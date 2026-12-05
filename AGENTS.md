@@ -58,6 +58,7 @@ Region totals score each function by its **best single instantiation in a single
 - **No exclusions.** Nothing is marked `coverage(off)`. Code that cannot run is restructured until it can, or removed.
 - **Test code counts.** Inline unit-test modules are measured with the code they test, so test helpers must be fully covered too, and deterministically: a proptest strategy must reach every arm of the reference model it feeds on every run, not by luck.
 - **Doctests do not count.** Code covered only by a doctest also needs a unit or integration test.
+- **Procedural macros:** unit tests call the expansion directly, and compiling the tests that use the macro covers the entry point. Keep each entry point a one-line call into the expansion.
 
 ### Test placement
 

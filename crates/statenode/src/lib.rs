@@ -7,67 +7,55 @@
 //! and the nodes whose joins (`add_edge([a, b], c)`) have heard from every
 //! source, run against the same snapshot, and their updates are applied
 //! together, in [`TaskPath`] order.
-//!
-//! ```
-//! use std::sync::Arc;
-//!
-//! use statenode::{
-//!     ChannelSpec, END, GraphBuilder, NameError, ReduceError, RunConfig, START, State, TaskPath,
-//!     node, reducer,
-//! };
-//!
-//! /// A state with one channel, `count`.
-//! #[derive(Clone, Default)]
-//! struct Counter {
-//!     count: i64,
-//! }
-//!
-//! /// An update to [`Counter`]: `None` leaves `count` unwritten.
-//! #[derive(Default)]
-//! struct CounterUpdate {
-//!     count: Option<i64>,
-//! }
-//!
-//! impl State for Counter {
-//!     type Update = CounterUpdate;
-//!
-//!     fn channels(&self) -> Result<Vec<ChannelSpec>, NameError> {
-//!         Ok(vec![ChannelSpec::new("count")?])
-//!     }
-//!
-//!     fn apply_step(
-//!         &mut self,
-//!         updates: Vec<(TaskPath, CounterUpdate)>,
-//!     ) -> Result<(), ReduceError> {
-//!         let writes = updates
-//!             .iter()
-//!             .filter_map(|(path, u)| u.count.map(|c| (path, c)));
-//!         reducer::replace("count", &mut self.count, writes)
-//!     }
-//! }
-//!
-//! # #[tokio::main]
-//! # async fn main() -> Result<(), Box<dyn std::error::Error>> {
-//! let mut g = GraphBuilder::<Counter>::new();
-//! let increment = g.add_node(
-//!     "increment",
-//!     node::from_fn(async |s: Arc<Counter>, _ctx| {
-//!         Ok(Some(CounterUpdate {
-//!             count: Some(s.count + 1),
-//!         }))
-//!     }),
-//! )?;
-//! g.add_edge(START, increment)?;
-//! g.add_edge(increment, END)?;
-//! let graph = g.compile()?;
-//!
-//! let out = graph
-//!     .invoke(CounterUpdate { count: Some(41) }, RunConfig::default())
-//!     .await?;
-//! assert_eq!(out.count, 42);
-//! # Ok(())
-//! # }
-//! ```
+#![cfg_attr(
+    feature = "derive",
+    doc = r#"
+A state is a struct whose fields are its channels. `#[derive(State)]`
+writes its update type and its [`State`](trait@State) implementation, which
+the trait's own documentation shows written by hand:
+
+```
+use std::sync::Arc;
+
+use statenode::{END, GraphBuilder, RunConfig, START, State, node};
+
+/// A state with one channel, `count`.
+#[derive(Clone, Default, State)]
+struct Counter {
+    /// The current count.
+    count: i64,
+}
+
+# #[tokio::main]
+# async fn main() -> Result<(), Box<dyn std::error::Error>> {
+let mut g = GraphBuilder::<Counter>::new();
+let increment = g.add_node(
+    "increment",
+    node::from_fn(async |s: Arc<Counter>, _ctx| {
+        Ok(CounterUpdate::default().count(s.count + 1))
+    }),
+)?;
+g.add_edge(START, increment)?;
+g.add_edge(increment, END)?;
+let graph = g.compile()?;
+
+let out = graph
+    .invoke(CounterUpdate::default().count(41), RunConfig::default())
+    .await?;
+assert_eq!(out.count, 42);
+# Ok(())
+# }
+```
+"#
+)]
+#![cfg_attr(
+    not(feature = "derive"),
+    doc = "
+A state implements [`State`], whose documentation shows how; the `derive`
+feature, on by default, adds `#[derive(State)]`, which writes the
+implementation for a struct.
+"
+)]
 //!
 //! A capturing `async` closure does not implement `Fn`, so it cannot be a
 //! node; clone the captures into an `async move` block instead:
@@ -110,4 +98,238 @@ pub use name::{MAX_NAME_LEN, NameError, NodeName};
 #[doc(inline)]
 pub use node::{BoxError, NodeContext, NodeError, NodeInput, NodeOutput};
 pub use state::{ChannelSpec, ReduceError, State};
+/// Derives [`State`](trait@State) for a struct with named fields, with its
+/// update type and the conversion of an update into a [`NodeOutput`].
+///
+/// Each field is one channel, named after the field without any `r#`, in
+/// declaration order. A field's `#[reducer]` attribute says how the writes to
+/// its channel apply, through a helper from [`reducer`]:
+///
+/// | Attribute | Applied with | Slot in the update |
+/// |---|---|---|
+/// | none, or `#[reducer(replace)]` | [`reducer::replace`] | `Option<T>` |
+/// | `#[reducer(append)]` | [`reducer::append`] | the field's type |
+/// | `#[reducer(combine = op)]` | [`reducer::combine`] | `Option<T>` |
+/// | `#[reducer(fold = op, update = U)]` | [`reducer::fold`] | `Vec<U>` |
+///
+/// `op` is any expression the helper takes as its operator, such as a
+/// function's path or a closure. It is passed to the helper as written, so a
+/// closure's parameter types are inferred.
+///
+/// # Generated items
+///
+/// For a state `S`, the derive generates:
+///
+/// - **`SUpdate`**, or the name `#[state(update = Name)]` on the struct gives
+///   it. It has the state's visibility and generics, and one slot per field,
+///   with the field's visibility and doc comments; an empty slot (`None`, or
+///   an empty list) leaves its channel unwritten. It implements `Default`, an
+///   update that writes nothing, and has one chainable setter per slot, named
+///   after the field: a `replace` or `combine` setter sets the value, an
+///   `append` setter adds any iterable of items, and a `fold` setter adds one
+///   write. It derives nothing else; implement `Debug` or `Clone` for it by
+///   hand if needed.
+/// - **`impl State for S`**. `channels()` lists the fields; `apply_step`
+///   moves every write out of the updates, never cloning one, and applies
+///   each channel's writes in declaration order. A field whose name breaks
+///   the [naming rules](crate::NodeName#naming-rules), such as one starting
+///   with `__`, fails [`GraphBuilder::compile`] with
+///   [`BuildError::InvalidChannelName`], as it would in a hand-written state.
+/// - **`impl From<SUpdate> for NodeOutput<S>`**, so a node returns its update
+///   directly: `Ok(update)`.
+///
+/// # Generics
+///
+/// Type and const parameters are supported; lifetime parameters are not,
+/// because a state is `'static`. The generated `State` impl requires
+/// `S: Clone + Send + Sync + 'static` and `SUpdate: Send + 'static` itself,
+/// so the struct needs no bounds for them, only those its operators use.
+///
+/// The update of a generic state also holds a hidden `__state` marker, since
+/// a parameter may appear only in a `fold` field, whose slot does not use it.
+/// Build such an update with `Default::default()` and the setters, or with
+/// `..Default::default()`. A generic state cannot have a field of its own
+/// named `__state`.
+///
+/// # Example
+///
+/// Two branches write the same channels in one step, and each channel's
+/// reducer merges their writes in task-path order:
+///
+/// ```
+/// use std::collections::BTreeSet;
+/// use std::sync::Arc;
+///
+/// use statenode::{BoxError, END, GraphBuilder, RunConfig, START, State, node};
+///
+/// /// A research state that parallel branches write.
+/// #[derive(Clone, Default, State)]
+/// struct Research {
+///     /// The question, written once.
+///     question: String,
+///     /// What the branches found, in task-path order.
+///     #[reducer(append)]
+///     findings: Vec<String>,
+///     /// What the branches cost, summed.
+///     #[reducer(combine = |total, cost| *total += cost)]
+///     cost: u64,
+///     /// The tags, each added once.
+///     #[reducer(fold = add_tag, update = String)]
+///     tags: BTreeSet<String>,
+/// }
+///
+/// /// Adds a tag; adding one twice is an error.
+/// fn add_tag(tags: &mut BTreeSet<String>, tag: String) -> Result<(), BoxError> {
+///     if tags.insert(tag.clone()) {
+///         Ok(())
+///     } else {
+///         Err(format!("`{tag}` is already a tag").into())
+///     }
+/// }
+///
+/// # #[tokio::main]
+/// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let mut g = GraphBuilder::<Research>::new();
+/// let web = g.add_node(
+///     "web",
+///     node::from_fn(async |_s: Arc<Research>, _ctx| {
+///         Ok(ResearchUpdate::default()
+///             .findings(["a blog post".to_owned()])
+///             .cost(3)
+///             .tags("web".to_owned()))
+///     }),
+/// )?;
+/// let papers = g.add_node(
+///     "papers",
+///     node::from_fn(async |_s: Arc<Research>, _ctx| {
+///         Ok(ResearchUpdate::default()
+///             .findings(["a paper".to_owned(), "another".to_owned()])
+///             .cost(5)
+///             .tags("papers".to_owned()))
+///     }),
+/// )?;
+/// g.add_edge(START, web)?;
+/// g.add_edge(START, papers)?;
+/// g.add_edge(web, END)?;
+/// g.add_edge(papers, END)?;
+/// let graph = g.compile()?;
+///
+/// let input = ResearchUpdate::default().question("What is new?".to_owned());
+/// let out = graph.invoke(input, RunConfig::default()).await?;
+/// assert_eq!(out.question, "What is new?");
+/// // `papers` sorts before `web`, so its findings come first.
+/// assert_eq!(out.findings, ["a paper", "another", "a blog post"]);
+/// assert_eq!(out.cost, 8);
+/// assert_eq!(
+///     out.tags,
+///     BTreeSet::from(["papers".to_owned(), "web".to_owned()])
+/// );
+/// # Ok(())
+/// # }
+/// ```
+///
+/// # Compile errors
+///
+/// Every problem is reported at once, each at the input it is about. The
+/// derive takes only a struct with named fields:
+///
+/// ```compile_fail
+/// #[derive(Clone, statenode::State)]
+/// struct Pair(u8, u8);
+/// ```
+///
+/// with no lifetime parameters:
+///
+/// ```compile_fail
+/// #[derive(Clone, statenode::State)]
+/// struct Borrowed<'a> {
+///     name: &'a str,
+/// }
+/// ```
+///
+/// A field takes one `#[reducer]`, naming one known reducer:
+///
+/// ```compile_fail
+/// #[derive(Clone, Default, statenode::State)]
+/// struct S {
+///     #[reducer(sum)]
+///     total: u64,
+/// }
+/// ```
+///
+/// ```compile_fail
+/// #[derive(Clone, Default, statenode::State)]
+/// struct S {
+///     #[reducer(append)]
+///     #[reducer(replace)]
+///     items: Vec<u8>,
+/// }
+/// ```
+///
+/// ```compile_fail
+/// #[derive(Clone, Default, statenode::State)]
+/// struct S {
+///     #[reducer()]
+///     total: u64,
+/// }
+/// ```
+///
+/// `combine` and `fold` take an operator, and `update` goes with `fold`
+/// alone, which needs it:
+///
+/// ```compile_fail
+/// #[derive(Clone, Default, statenode::State)]
+/// struct S {
+///     #[reducer(combine)]
+///     total: u64,
+/// }
+/// ```
+///
+/// ```compile_fail
+/// # fn add(tags: &mut Vec<u8>, tag: u8) -> Result<(), statenode::BoxError> { Ok(()) }
+/// #[derive(Clone, Default, statenode::State)]
+/// struct S {
+///     #[reducer(fold = add)]
+///     tags: Vec<u8>,
+/// }
+/// ```
+///
+/// ```compile_fail
+/// #[derive(Clone, Default, statenode::State)]
+/// struct S {
+///     #[reducer(append, update = u8)]
+///     items: Vec<u8>,
+/// }
+/// ```
+///
+/// `#[state]` takes only `update`, and goes on the struct, as `#[reducer]`
+/// goes on a field:
+///
+/// ```compile_fail
+/// #[derive(Clone, Default, statenode::State)]
+/// #[state(name = Edit)]
+/// struct S {
+///     total: u64,
+/// }
+/// ```
+///
+/// ```compile_fail
+/// #[derive(Clone, Default, statenode::State)]
+/// #[reducer(append)]
+/// struct S {
+///     items: Vec<u8>,
+/// }
+/// ```
+///
+/// A field cannot be named `default`, since its setter would shadow
+/// `Default::default` on the update:
+///
+/// ```compile_fail
+/// #[derive(Clone, Default, statenode::State)]
+/// struct S {
+///     default: u8,
+/// }
+/// ```
+#[cfg(feature = "derive")]
+pub use statenode_macros::State;
 pub use task::{TaskKind, TaskPath};
