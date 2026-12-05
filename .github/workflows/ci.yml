@@ -55,7 +55,8 @@ env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: -D warnings
   # Integration tests are excluded from coverage; inline unit-test modules
-  # are measured with the code they test (see AGENTS.md).
+  # are measured with the code they test, and proc-macro entry points through
+  # the macro library rustc loads (see AGENTS.md).
   COVERAGE_IGNORE: '(^|/)tests/'
 
 jobs:

@@ -7,8 +7,14 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+default = ["derive"]
+# `#[derive(State)]`, re-exported from `statenode-macros`.
+derive = ["dep:statenode-macros"]
+
 [dependencies]
 futures-util = { workspace = true, features = ["alloc"] }
+statenode-macros = { workspace = true, optional = true }
 tower = { workspace = true, features = ["util"] }
 
 [dev-dependencies]
@@ -19,3 +25,12 @@ tower = { workspace = true, features = ["buffer", "limit", "retry", "timeout", "
 
 [lints]
 workspace = true
+
+# Binaries written with `#[derive(State)]`.
+[[test]]
+name = "derive"
+required-features = ["derive"]
+
+[[test]]
+name = "examples"
+required-features = ["derive"]

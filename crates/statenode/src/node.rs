@@ -47,6 +47,11 @@ impl<S, C> Clone for NodeInput<S, C> {
 }
 
 /// What a node returns: at most one update to the state.
+///
+/// A node builds one from `()`, an `Option` of an update, or
+/// [`update`](Self::update). The update of a state written with
+/// `#[derive(State)]` also converts into one, so a node can return it
+/// directly.
 #[non_exhaustive]
 pub struct NodeOutput<S: State> {
     /// The update to apply, if any.
@@ -170,8 +175,9 @@ impl<C> Clone for NodeContext<C> {
 ///
 /// The function receives a snapshot of the state and the node's context, and
 /// returns a future resolving to anything that converts into a
-/// [`NodeOutput`]: `()` for no update, an `Option` of an update, or a
-/// [`NodeOutput`]. Named `async fn`s, generic ones included, closures
+/// [`NodeOutput`]: `()` for no update, an `Option` of an update, a
+/// [`NodeOutput`], or the update of a state written with `#[derive(State)]`,
+/// which converts directly. Named `async fn`s, generic ones included, closures
 /// returning an `async move` block, and capture-free `async` closures are all
 /// accepted. A capturing `async` closure is not, because it does not
 /// implement `Fn`; clone the captures into an `async move` block instead.
