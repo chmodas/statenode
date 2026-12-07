@@ -14,6 +14,10 @@
 //! This is the only module tied to the scheduling algorithm. Non-generic, so
 //! every state type shares one implementation of the scheduling rules.
 
+use std::borrow::Cow;
+use std::collections::HashMap;
+
+use crate::branch::Routes;
 use crate::builder::ValidTopology;
 use crate::name::NodeName;
 
@@ -43,7 +47,8 @@ impl ChannelVersion {
 /// order. An edge `a → b` means "when `a` completes, write `b`'s trigger
 /// channel" (an edge to `END` writes nothing); a join `[a, b] → c` means
 /// "when `a` or `b` completes, it arrives at the join's barrier", which
-/// triggers `c` once both have.
+/// triggers `c` once both have. A branch writes the trigger channels of the
+/// destinations its router chose, which [`Wiring::resolve`] finds.
 #[derive(Debug)]
 pub(crate) struct Wiring {
     /// Node names, by node index.
@@ -65,12 +70,21 @@ pub(crate) struct Wiring {
     /// How many sources each channel waits for, by channel: none for a
     /// trigger channel, every source of the join for a barrier.
     pub(crate) required: Vec<usize>,
+    /// Each branch's keys and the trigger channel each writes, `None` for
+    /// `END`, by branch.
+    pub(crate) paths: Vec<HashMap<Cow<'static, str>, Option<usize>>>,
+    /// The branches leaving each node, by node, in the order they were
+    /// added.
+    pub(crate) node_branches: Vec<Vec<usize>>,
+    /// The branches leaving `START`, in the order they were added.
+    pub(crate) start_branches: Vec<usize>,
 }
 
 impl Wiring {
     /// Lowers `topology`: each node's successors become the trigger channels
-    /// it writes, each joins a barrier channel, and nodes are ranked by name
-    /// for task-path order.
+    /// it writes, each join a barrier channel, each branch a map from its
+    /// keys to trigger channels, and nodes are ranked by name for task-path
+    /// order.
     pub(crate) fn new(topology: ValidTopology) -> Self {
         let len = topology.names.len();
         let mut by_name: Vec<(&NodeName, usize)> = topology.names.iter().zip(0..).collect();
@@ -97,6 +111,19 @@ impl Wiring {
                     .for_each(|of| of.push((barrier, position)));
             }
         }
+        let mut paths = Vec::with_capacity(topology.branches.len());
+        let mut node_branches: Vec<Vec<usize>> = vec![Vec::new(); len];
+        let mut start_branches = Vec::new();
+        for (index, branch) in topology.branches.into_iter().enumerate() {
+            match branch.from {
+                None => start_branches.push(index),
+                Some(node) => node_branches
+                    .get_mut(node)
+                    .into_iter()
+                    .for_each(|of| of.push(index)),
+            }
+            paths.push(branch.routes.into_iter().collect());
+        }
         Self {
             rank,
             successors: topology.successors,
@@ -106,7 +133,33 @@ impl Wiring {
             triggers,
             arrivals,
             required,
+            paths,
+            node_branches,
+            start_branches,
         }
+    }
+
+    /// The branches leaving `node`, in the order they were added.
+    pub(crate) fn branches_of(&self, node: usize) -> &[usize] {
+        self.node_branches.get(node).map_or(&[], Vec::as_slice)
+    }
+
+    /// The trigger channels `routes` write through `branch`: one per key, in
+    /// order, duplicates kept, with keys leading to `END` writing nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first key the branch does not map.
+    pub(crate) fn resolve(&self, branch: usize, routes: &Routes) -> Result<Vec<usize>, String> {
+        let paths = self.paths.get(branch);
+        let mut channels = Vec::new();
+        for key in routes.iter() {
+            let to = paths
+                .and_then(|paths| paths.get(key))
+                .ok_or_else(|| key.to_owned())?;
+            channels.extend(*to);
+        }
+        Ok(channels)
     }
 }
 
@@ -198,13 +251,15 @@ impl<'w> Scheduler<'w> {
         tasks
     }
 
-    /// The trigger channels the completed `tasks` write.
-    pub(crate) fn written_by(&self, tasks: &[usize]) -> Vec<usize> {
+    /// The trigger channels the completed `tasks` write: their successors,
+    /// then the channels their branches `routed` to.
+    pub(crate) fn written_by(&self, tasks: &[usize], routed: Vec<usize>) -> Vec<usize> {
         tasks
             .iter()
             .filter_map(|&node| self.wiring.successors.get(node))
             .flatten()
             .copied()
+            .chain(routed)
             .collect()
     }
 
@@ -289,7 +344,7 @@ mod tests {
     use std::iter::once;
 
     use super::*;
-    use crate::builder::Join;
+    use crate::builder::{BranchSpec, Join};
     use crate::testing::valid_name;
 
     // --- ChannelVersion ------------------------------------------------------
@@ -315,7 +370,7 @@ mod tests {
     /// The parts of a topology to lower: distinct valid names, as the builder
     /// guarantees, and arbitrary edges between them. Lowering does not
     /// validate, so the edges need not form a valid graph.
-    #[derive(Debug, Arbitrary)]
+    #[derive(Debug, Clone, Arbitrary)]
     struct Parts {
         /// The node names, by node index, shuffled by proptest's own RNG so a
         /// recorded failure replays in the same declaration order.
@@ -340,9 +395,47 @@ mod tests {
             1..3
         ))]
         joins: Vec<(Vec<usize>, usize)>,
+        /// The node the one branch every case has from a node leaves.
+        #[strategy(0..#names.len())]
+        branch_from: usize,
+        /// The nodes the branches every case has, one from `START` and one
+        /// from a node, route to, besides `END`.
+        #[strategy(prop::collection::vec(0..#names.len(), 1..3))]
+        routed: Vec<usize>,
+        /// More branches, each from a node or `START` (`None`), to nodes or
+        /// `END` (`None`).
+        #[strategy(prop::collection::vec(
+            (
+                prop::option::of(0..#names.len()),
+                prop::collection::vec(prop::option::of(0..#names.len()), 1..4),
+            ),
+            0..3
+        ))]
+        more_branches: Vec<(Option<usize>, Vec<Option<usize>>)>,
     }
 
     impl Parts {
+        /// Every branch, by branch index: its source and its destinations,
+        /// keyed `k0`, `k1`, … in order. The first leaves `START` and the
+        /// second a node, and both route to `END` and to nodes.
+        fn branches(&self) -> Vec<BranchSpec> {
+            let dests: Vec<Option<usize>> = std::iter::once(None)
+                .chain(self.routed.iter().copied().map(Some))
+                .collect();
+            [(None, dests.clone()), (Some(self.branch_from), dests)]
+                .into_iter()
+                .chain(self.more_branches.iter().cloned())
+                .map(|(from, dests)| BranchSpec {
+                    from,
+                    routes: dests
+                        .into_iter()
+                        .enumerate()
+                        .map(|(key, to)| (Cow::Owned(format!("k{key}")), to))
+                        .collect(),
+                })
+                .collect()
+        }
+
         /// The names as node names.
         fn names(&self) -> Vec<NodeName> {
             self.names
@@ -365,6 +458,7 @@ mod tests {
                         target: *target,
                     })
                     .collect(),
+                branches: self.branches(),
             }
         }
     }
@@ -420,6 +514,71 @@ mod tests {
         );
     }
 
+    /// Each branch becomes a map from its keys to its destinations' trigger
+    /// channels, `END` as `None`, and is listed under its source, `START` or
+    /// a node, in declaration order.
+    #[proptest]
+    fn lowering_maps_each_branch(parts: Parts) {
+        let w = Wiring::new(parts.topology());
+        let branches = parts.branches();
+        let paths: Vec<HashMap<Cow<'static, str>, Option<usize>>> = branches
+            .iter()
+            .map(|branch| branch.routes.iter().cloned().collect())
+            .collect();
+        let of = |from: Option<usize>| -> Vec<usize> {
+            (0..branches.len())
+                .filter(|&b| branches[b].from == from)
+                .collect()
+        };
+        prop_assert_eq!(&w.paths, &paths);
+        prop_assert_eq!(&w.start_branches, &of(None));
+        for node in 0..parts.names.len() {
+            let expected = of(Some(node));
+            prop_assert_eq!(w.branches_of(node), expected.as_slice());
+        }
+        prop_assert!(w.branches_of(parts.names.len()).is_empty());
+    }
+
+    /// The routes of a branch resolve to the trigger channels of their
+    /// destinations, in order, duplicates kept and `END` writing nothing.
+    #[proptest]
+    fn routes_resolve_to_trigger_channels_in_order(
+        parts: Parts,
+        #[strategy(prop::collection::vec(any::<prop::sample::Index>(), 0..6))] picks: Vec<
+            prop::sample::Index,
+        >,
+    ) {
+        let w = Wiring::new(parts.topology());
+        for (index, branch) in parts.branches().iter().enumerate() {
+            let chosen: Vec<&(Cow<'static, str>, Option<usize>)> =
+                picks.iter().map(|pick| pick.get(&branch.routes)).collect();
+            let routes = Routes::concat(
+                chosen
+                    .iter()
+                    .map(|(key, _)| Routes::one(key.clone()))
+                    .collect(),
+            );
+            let channels: Vec<usize> = chosen.iter().filter_map(|(_, to)| *to).collect();
+            prop_assert_eq!(w.resolve(index, &routes), Ok(channels));
+        }
+    }
+
+    /// A key the branch does not map fails resolution, naming the first such
+    /// key, wherever it falls among mapped ones.
+    #[proptest]
+    fn an_unknown_key_names_the_first_one(parts: Parts, at: prop::sample::Index) {
+        let w = Wiring::new(parts.topology());
+        let mut keys: Vec<Cow<'static, str>> = parts.branches()[1]
+            .routes
+            .iter()
+            .map(|(key, _)| key.clone())
+            .collect();
+        keys.insert(at.index(keys.len() + 1), "unknown".into());
+        keys.push("also unknown".into());
+        let routes = Routes::concat(keys.into_iter().map(Routes::one).collect());
+        prop_assert_eq!(w.resolve(1, &routes), Err("unknown".to_owned()));
+    }
+
     // --- Scheduler -----------------------------------------------------------
 
     /// Wiring lowered from one node per entry of `successors`, named `n000`,
@@ -440,6 +599,7 @@ mod tests {
                 .into_iter()
                 .map(|(sources, target)| Join { sources, target })
                 .collect(),
+            branches: Vec::new(),
         })
     }
 
@@ -581,7 +741,7 @@ mod tests {
     /// and returns what it planned.
     fn step(s: &mut Scheduler<'_>) -> Vec<usize> {
         let tasks = s.plan();
-        let written = s.written_by(&tasks);
+        let written = s.written_by(&tasks, Vec::new());
         s.barrier(&tasks, written);
         tasks
     }
@@ -628,6 +788,24 @@ mod tests {
     #[proptest]
     fn nothing_is_planned_before_the_input(graph: Graph) {
         prop_assert_eq!(Scheduler::new(&graph.wiring()).plan(), Vec::<usize>::new());
+    }
+
+    /// The channels completed tasks write are their nodes' successors, in
+    /// task order, then the channels their branches routed to.
+    #[proptest]
+    fn routed_writes_follow_the_static_ones(
+        parts: Parts,
+        #[strategy(prop::collection::vec(0..#parts.names.len(), 0..4))] tasks: Vec<usize>,
+        #[strategy(prop::collection::vec(0..#parts.names.len(), 0..4))] routed: Vec<usize>,
+    ) {
+        let w = Wiring::new(parts.topology());
+        let s = Scheduler::new(&w);
+        let mut expected: Vec<usize> = tasks
+            .iter()
+            .flat_map(|&node| parts.successors[node].clone())
+            .collect();
+        expected.extend(&routed);
+        prop_assert_eq!(s.written_by(&tasks, routed), expected);
     }
 
     /// A node whose trigger channel is written several times in one step is
@@ -751,7 +929,7 @@ mod tests {
             prop_assert_eq!(&tasks, &plan_by_full_scan(&s));
             let before = s.versions.clone();
             let max_before = s.max_version;
-            let written = s.written_by(&tasks);
+            let written = s.written_by(&tasks, Vec::new());
             let consumed = tasks
                 .iter()
                 .flat_map(|&n| w.triggers[n].iter().copied())
@@ -877,7 +1055,7 @@ mod tests {
         );
         let mut s = Scheduler::new(&w);
         s.barrier(&others(sources, &[edge]), Vec::new());
-        s.barrier(&[edge], s.written_by(&[edge]));
+        s.barrier(&[edge], s.written_by(&[edge], Vec::new()));
         prop_assert_eq!(
             &s.updated,
             &vec![target, barrier],
@@ -929,7 +1107,7 @@ mod tests {
             vec![((0..sources).collect(), target)],
         );
         let mut s = Scheduler::new(&w);
-        s.barrier(&partial, s.written_by(&partial));
+        s.barrier(&partial, s.written_by(&partial, Vec::new()));
         prop_assert_eq!(s.plan(), vec![target], "through the edge");
         s.barrier(&[target], Vec::new());
         prop_assert_eq!(

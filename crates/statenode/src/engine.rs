@@ -5,7 +5,9 @@
 //!
 //! 1. **Plan** the step's tasks ([`Scheduler::plan`]).
 //! 2. **Execute** them concurrently, against one immutable snapshot of the
-//!    state, and wait for every one to finish.
+//!    state, and wait for every one to finish. A task runs its node, then
+//!    the routers of its node's branches, which choose where the run goes
+//!    from the snapshot and the node's own update.
 //! 3. **Apply** their updates in task-path order with
 //!    [`State::apply_step`], then close the step ([`Scheduler::barrier`]),
 //!    recording what it wrote, and which joins its tasks arrived at, so the
@@ -21,7 +23,7 @@
 //!
 //! Planning and execution change nothing, and the barrier runs only after the
 //! updates were applied, so a failing step leaves the scheduling state as it
-//! was.
+//! was, and the routes its tasks chose count for nothing.
 //!
 //! A failed run is reported as a [`RunError`].
 
@@ -34,11 +36,12 @@ use std::sync::Arc;
 use futures_util::future::join_all;
 use tower::ServiceExt as _;
 
+use crate::branch::{BoxRouter, Routing};
 use crate::builder::ValidTopology;
 use crate::config::RunConfig;
-use crate::node::{BoxNode, NodeContext, NodeError, NodeInput};
+use crate::node::{BoxError, BoxNode, NodeContext, NodeError, NodeInput};
 use crate::state::{ReduceError, State};
-use crate::task::TaskPath;
+use crate::task::{TaskKind, TaskPath};
 use pregel::{Scheduler, Wiring};
 
 /// A validated, immutable graph, ready to run.
@@ -56,6 +59,8 @@ struct Inner<S: State, C> {
     initial: S,
     /// The nodes, by node index.
     nodes: Vec<BoxNode<S, C>>,
+    /// The branches' routers, by branch index.
+    routers: Vec<BoxRouter<S, C>>,
     /// The topology, lowered for the scheduler.
     wiring: Wiring,
 }
@@ -71,11 +76,17 @@ impl<S: State, C> Clone for CompiledGraph<S, C> {
 
 impl<S: State, C: Send + Sync + 'static> CompiledGraph<S, C> {
     /// A compiled graph from validated parts.
-    pub(crate) fn new(initial: S, nodes: Vec<BoxNode<S, C>>, topology: ValidTopology) -> Self {
+    pub(crate) fn new(
+        initial: S,
+        nodes: Vec<BoxNode<S, C>>,
+        routers: Vec<BoxRouter<S, C>>,
+        topology: ValidTopology,
+    ) -> Self {
         Self {
             inner: Arc::new(Inner {
                 initial,
                 nodes,
+                routers,
                 wiring: Wiring::new(topology),
             }),
         }
@@ -86,19 +97,47 @@ impl<S: State, C: Send + Sync + 'static> CompiledGraph<S, C> {
     ///
     /// # Errors
     ///
-    /// Returns [`RunError::Node`] if a node fails (the first by name, if
-    /// several fail in one step), [`RunError::Reduce`] if the state rejects an
-    /// update (including the input), and [`RunError::RecursionLimit`] if a
-    /// node is planned for the superstep the recursion limit forbids.
+    /// Returns:
+    ///
+    /// - [`RunError::Node`] if a node fails;
+    /// - [`RunError::Router`] if a router fails, and
+    ///   [`RunError::UnknownRoute`] if it returns a key its branch does not
+    ///   map;
+    /// - [`RunError::Reduce`] if the state rejects an update, including the
+    ///   input;
+    /// - [`RunError::RecursionLimit`] if a node is planned for the superstep
+    ///   the recursion limit forbids.
+    ///
+    /// Within a step, the error reported is the first failing task's, by
+    /// node name, whether its node or one of its routers failed; a step whose
+    /// tasks failed applies no update. The routers of [`START`](crate::START)
+    /// branches run before the input is applied, so their failure is reported
+    /// before a rejected input.
     pub async fn invoke(&self, input: S::Update, config: RunConfig<C>) -> Result<S, RunError> {
         let inner = &*self.inner;
         let limit = config.recursion_limit;
+        let context: &C = &config.context;
+        let input_path = TaskPath::input();
+        let start_routed = route(
+            &inner.routers,
+            &inner.wiring,
+            &inner.wiring.start_branches,
+            &Routing::new(
+                &inner.initial,
+                Some(&input),
+                u64::from(limit.get()),
+                context,
+                &input_path,
+            ),
+        )?;
         let mut state = Arc::new(inner.initial.clone());
         Arc::make_mut(&mut state)
-            .apply_step(vec![(TaskPath::input(), input)])
+            .apply_step(vec![(input_path, input)])
             .map_err(RunError::Reduce)?;
         let mut scheduler = Scheduler::new(&inner.wiring);
-        scheduler.barrier(&[], inner.wiring.start_targets.clone());
+        let mut written = inner.wiring.start_targets.clone();
+        written.extend(start_routed);
+        scheduler.barrier(&[], written);
 
         let mut step: u64 = 0;
         loop {
@@ -115,10 +154,17 @@ impl<S: State, C: Send + Sync + 'static> CompiledGraph<S, C> {
             // results in plan order, which is task-path order, so the first
             // error collected is the first failing task by name, and the
             // updates arrive sorted.
+            let snapshot: &S = &state;
             let runs = tasks
                 .iter()
-                .filter_map(|&node| inner.nodes.get(node).zip(inner.wiring.names.get(node)))
-                .map(|(node, name)| {
+                .filter_map(|&index| {
+                    inner
+                        .nodes
+                        .get(index)
+                        .zip(inner.wiring.names.get(index))
+                        .map(|(node, name)| (index, node, name))
+                })
+                .map(|(index, node, name)| {
                     let task_path = TaskPath::pull(step, name.clone());
                     let ctx = NodeContext::new(
                         task_path.clone(),
@@ -131,31 +177,90 @@ impl<S: State, C: Send + Sync + 'static> CompiledGraph<S, C> {
                         ctx,
                     };
                     async move {
-                        match node.clone().oneshot(input).await {
-                            Ok(output) => Ok((task_path, output)),
-                            Err(source) => Err(NodeError::new(name.clone(), task_path, source)),
-                        }
+                        let output = node.clone().oneshot(input).await.map_err(|source| {
+                            RunError::Node(NodeError::new(name.clone(), task_path.clone(), source))
+                        })?;
+                        // Synchronous, so the view, which need not be `Send`,
+                        // is never held across an await.
+                        let routed = route(
+                            &inner.routers,
+                            &inner.wiring,
+                            inner.wiring.branches_of(index),
+                            &Routing::new(
+                                snapshot,
+                                output.update_ref(),
+                                remaining_steps,
+                                context,
+                                &task_path,
+                            ),
+                        )?;
+                        Ok::<_, RunError>((task_path, output, routed))
                     }
                 });
             let outputs = join_all(runs)
                 .await
                 .into_iter()
-                .collect::<Result<Vec<_>, NodeError>>()
-                .map_err(RunError::Node)?;
-            let updates = outputs
-                .into_iter()
-                .filter_map(|(task_path, output)| {
-                    output.into_update().map(|update| (task_path, update))
-                })
-                .collect();
+                .collect::<Result<Vec<_>, RunError>>()?;
+            let mut updates = Vec::with_capacity(outputs.len());
+            let mut routed = Vec::new();
+            for (task_path, output, channels) in outputs {
+                updates.extend(output.into_update().map(|update| (task_path, update)));
+                routed.extend(channels);
+            }
 
             Arc::make_mut(&mut state)
                 .apply_step(updates)
                 .map_err(RunError::Reduce)?;
-            let written = scheduler.written_by(&tasks);
+            let written = scheduler.written_by(&tasks, routed);
             scheduler.barrier(&tasks, written);
             step += 1;
         }
+    }
+}
+
+/// The trigger channels the routers of `branches` choose from `view`, in
+/// order: each router runs in turn, and the first to fail, or to return a
+/// key its branch does not map, stops the rest.
+///
+/// # Errors
+///
+/// Returns [`RunError::Router`] for a router's error, or
+/// [`RunError::UnknownRoute`] for a key its branch does not map.
+fn route<S: State, C>(
+    routers: &[BoxRouter<S, C>],
+    wiring: &Wiring,
+    branches: &[usize],
+    view: &Routing<'_, S, C>,
+) -> Result<Vec<usize>, RunError> {
+    let mut routed = Vec::new();
+    for (branch, router) in branches
+        .iter()
+        .filter_map(|&branch| routers.get(branch).map(|router| (branch, router)))
+    {
+        let chosen = router(view).map_err(|source| router_error(view.task_path(), source))?;
+        let channels = wiring
+            .resolve(branch, &chosen)
+            .map_err(|key| unknown_route(view.task_path(), key))?;
+        routed.extend(channels);
+    }
+    Ok(routed)
+}
+
+/// [`RunError::Router`] for the router of `task_path` that failed with
+/// `source`.
+fn router_error(task_path: &TaskPath, source: BoxError) -> RunError {
+    RunError::Router {
+        task_path: task_path.clone(),
+        source,
+    }
+}
+
+/// [`RunError::UnknownRoute`] for the router of `task_path` that returned
+/// `key`.
+fn unknown_route(task_path: &TaskPath, key: String) -> RunError {
+    RunError::UnknownRoute {
+        task_path: task_path.clone(),
+        key,
     }
 }
 
@@ -179,6 +284,57 @@ pub enum RunError {
     Node(NodeError),
     /// The state rejected an update.
     Reduce(ReduceError),
+    /// A router returned an error.
+    ///
+    /// Like a node's failure, the first by task path if several tasks of a
+    /// step failed. Its source is the router's own error.
+    ///
+    /// Non-exhaustive, so the error can gain fields without a breaking change.
+    #[non_exhaustive]
+    Router {
+        /// The task whose router failed: its node's, or the input's for a
+        /// [`START`](crate::START) branch.
+        task_path: TaskPath,
+        /// The router's error.
+        source: BoxError,
+    },
+    /// A router returned a key its branch does not map.
+    ///
+    /// A router whose keys are a [`Route`](trait@crate::Route) type returns one
+    /// only if the type's [`KEYS`](trait@crate::Route#associatedconstant.KEYS) leaves out a key.
+    ///
+    /// Non-exhaustive, so the error can gain fields without a breaking change.
+    #[non_exhaustive]
+    UnknownRoute {
+        /// The task whose router returned the key: its node's, or the
+        /// input's for a [`START`](crate::START) branch.
+        task_path: TaskPath,
+        /// The key.
+        key: String,
+    },
+}
+
+/// Who a router ran for, as the router errors name it: `START`, or the node
+/// with the step it ran in.
+struct RouterOf<'a>(&'a TaskPath);
+
+impl RouterOf<'_> {
+    /// The task, as a sentence's subject: "START", or "node `n`".
+    fn subject(&self) -> String {
+        match self.0.kind() {
+            TaskKind::Input => "START".to_owned(),
+            TaskKind::Pull { node } => format!("node `{node}`"),
+        }
+    }
+
+    /// The step, as a closing phrase: nothing for `START`, " in step 2" for
+    /// a node.
+    fn step(&self) -> String {
+        match self.0.kind() {
+            TaskKind::Input => String::new(),
+            TaskKind::Pull { .. } => format!(" in step {}", self.0.step()),
+        }
+    }
 }
 
 impl fmt::Display for RunError {
@@ -190,6 +346,19 @@ impl fmt::Display for RunError {
             ),
             Self::Node(e) => fmt::Display::fmt(e, f),
             Self::Reduce(e) => fmt::Display::fmt(e, f),
+            Self::Router { task_path, .. } => {
+                let of = RouterOf(task_path);
+                write!(f, "a router of {} failed{}", of.subject(), of.step())
+            }
+            Self::UnknownRoute { task_path, key } => {
+                let of = RouterOf(task_path);
+                write!(
+                    f,
+                    "{} routed to unknown key {key:?}{}",
+                    of.subject(),
+                    of.step()
+                )
+            }
         }
     }
 }
@@ -197,9 +366,10 @@ impl fmt::Display for RunError {
 impl std::error::Error for RunError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::RecursionLimit { .. } => None,
+            Self::RecursionLimit { .. } | Self::UnknownRoute { .. } => None,
             Self::Node(e) => e.source(),
             Self::Reduce(e) => e.source(),
+            Self::Router { source, .. } => Some(&**source),
         }
     }
 }
@@ -282,5 +452,51 @@ mod tests {
         let reduce = RunError::Reduce(ReduceError::new("count", "must not be negative"));
         assert_eq!(reduce.to_string(), "channel `count` rejected an update");
         assert_eq!(reduce.source().unwrap().to_string(), "must not be negative");
+    }
+
+    /// Router errors name the task, `START` or the node and its step, and an
+    /// unknown key quoted and escaped; a router's failure has the router's
+    /// error as its source, and an unknown key none.
+    #[test]
+    fn router_error_messages_name_the_task() {
+        let name = NodeName::new("plan").unwrap();
+        let cases = [
+            (
+                RunError::Router {
+                    task_path: TaskPath::pull(2, name.clone()),
+                    source: "no model".into(),
+                },
+                "a router of node `plan` failed in step 2",
+                Some("no model"),
+            ),
+            (
+                RunError::Router {
+                    task_path: TaskPath::input(),
+                    source: "no input".into(),
+                },
+                "a router of START failed",
+                Some("no input"),
+            ),
+            (
+                RunError::UnknownRoute {
+                    task_path: TaskPath::pull(3, name),
+                    key: "tool \"x\"".to_owned(),
+                },
+                "node `plan` routed to unknown key \"tool \\\"x\\\"\" in step 3",
+                None,
+            ),
+            (
+                RunError::UnknownRoute {
+                    task_path: TaskPath::input(),
+                    key: "done".to_owned(),
+                },
+                "START routed to unknown key \"done\"",
+                None,
+            ),
+        ];
+        for (error, message, source) in cases {
+            assert_eq!(error.to_string(), message);
+            assert_eq!(error.source().map(ToString::to_string).as_deref(), source);
+        }
     }
 }

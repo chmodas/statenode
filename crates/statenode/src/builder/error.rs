@@ -6,9 +6,10 @@ use crate::name::{NameError, NodeName};
 
 /// A graph could not be built.
 ///
-/// Names and edges are checked when they are passed in, in the order the
-/// eager variants are declared, from [`InvalidName`](Self::InvalidName) to
-/// [`DuplicateEdge`](Self::DuplicateEdge). The structural checks run in
+/// Names and edges are checked when they are passed in: names by
+/// [`add_node`](crate::GraphBuilder::add_node), and plain edges, joins and
+/// branches by [`add_edge`](crate::GraphBuilder::add_edge), each in the
+/// order documented there. The structural checks run in
 /// [`compile`](crate::GraphBuilder::compile), in the order the variants from
 /// [`Empty`](Self::Empty) on are declared. The first failure is reported.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,9 +44,24 @@ pub enum BuildError {
         /// or as `join:a+b:c` for a join, its sources in name order.
         edge: String,
     },
+    /// A branch was added from a join: a branch leaves one node, or `START`.
+    BranchFromJoin,
+    /// A branch maps no key.
+    EmptyBranch,
+    /// A branch maps the same key twice.
+    DuplicateRoute {
+        /// The key, the first mapped a second time.
+        key: String,
+    },
+    /// A branch whose router returns a [`Route`](trait@crate::Route) does not map
+    /// every key the type declares.
+    MissingRoute {
+        /// The key, the first in [`Route::KEYS`](trait@crate::Route#associatedconstant.KEYS) left out.
+        key: String,
+    },
     /// The graph has no nodes.
     Empty,
-    /// No edge leaves `START`.
+    /// No edge or branch leaves `START`.
     NoStartEdge,
     /// A node cannot be reached from `START`.
     Unreachable {
@@ -80,8 +96,19 @@ impl fmt::Display for BuildError {
             }
             Self::JoinToEnd => f.write_str("a join cannot lead to END"),
             Self::DuplicateEdge { edge } => write!(f, "the edge `{edge}` is declared twice"),
+            Self::BranchFromJoin => {
+                f.write_str("a branch cannot leave a join; branch from one node instead")
+            }
+            Self::EmptyBranch => f.write_str("a branch maps no key"),
+            Self::DuplicateRoute { key } => write!(f, "a branch maps the key {key:?} twice"),
+            Self::MissingRoute { key } => {
+                write!(
+                    f,
+                    "a branch leaves out the key {key:?} its route type declares"
+                )
+            }
             Self::Empty => f.write_str("the graph has no nodes"),
-            Self::NoStartEdge => f.write_str("no edge leaves START"),
+            Self::NoStartEdge => f.write_str("no edge or branch leaves START"),
             Self::Unreachable { node } => write!(f, "node `{node}` cannot be reached from START"),
             Self::InvalidChannelName(e) => write!(f, "invalid channel name: {e}"),
             Self::DuplicateChannel { name } => {
@@ -100,7 +127,7 @@ mod tests {
     use super::*;
 
     /// Each message names the problem and, where there is one, the offending
-    /// node or channel.
+    /// node, channel or key; keys are quoted and escaped.
     #[test]
     fn error_messages_name_the_problem() {
         let cases = [
@@ -141,8 +168,25 @@ mod tests {
                 },
                 "the edge `plan → END` is declared twice",
             ),
+            (
+                BuildError::BranchFromJoin,
+                "a branch cannot leave a join; branch from one node instead",
+            ),
+            (BuildError::EmptyBranch, "a branch maps no key"),
+            (
+                BuildError::DuplicateRoute {
+                    key: "tools \"x\"".to_owned(),
+                },
+                "a branch maps the key \"tools \\\"x\\\"\" twice",
+            ),
+            (
+                BuildError::MissingRoute {
+                    key: "done".to_owned(),
+                },
+                "a branch leaves out the key \"done\" its route type declares",
+            ),
             (BuildError::Empty, "the graph has no nodes"),
-            (BuildError::NoStartEdge, "no edge leaves START"),
+            (BuildError::NoStartEdge, "no edge or branch leaves START"),
             (
                 BuildError::Unreachable {
                     node: NodeName::new("plan").unwrap(),

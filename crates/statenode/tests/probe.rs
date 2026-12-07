@@ -13,8 +13,9 @@ use std::num::NonZeroU32;
 use std::sync::Arc;
 
 use statenode::{
-    BuildError, ChannelSpec, END, GraphBuilder, NameError, NodeContext, NodeInput, NodeOutput,
-    ReduceError, RunConfig, RunError, START, State, TaskKind, TaskPath, node,
+    BoxError, Branch, BuildError, ChannelSpec, END, GraphBuilder, NameError, NodeContext,
+    NodeInput, NodeOutput, ReduceError, Route, Routing, RunConfig, RunError, START, State,
+    TaskKind, TaskPath, node,
 };
 
 /// The probe state: a value and a log.
@@ -388,4 +389,282 @@ async fn a_node_error_wins_over_a_reduce_error_in_the_same_step() {
         panic!("expected a node error, got {error:?}");
     };
     assert_eq!(error.node().as_str(), "b_fail");
+}
+
+/// The probe's typed route keys, written by hand so this binary runs without
+/// the `derive` feature.
+#[derive(Debug, Clone, Copy)]
+pub enum Next {
+    /// Go round again.
+    Again,
+    /// Stop.
+    Stop,
+}
+
+impl Route for Next {
+    const KEYS: &'static [&'static str] = &["again", "stop"];
+
+    fn key(&self) -> &'static str {
+        match self {
+            Self::Again => "again",
+            Self::Stop => "stop",
+        }
+    }
+}
+
+/// A graph whose one node, `step`, sets the value to one more than it was;
+/// a `START` branch routes to it, and `branches` leave it.
+///
+/// # Errors
+///
+/// If the builder rejects the graph.
+fn branched(
+    start: Branch<Probe, ProbeCtx>,
+    branches: Vec<Branch<Probe, ProbeCtx>>,
+) -> Result<statenode::CompiledGraph<Probe, ProbeCtx>, BuildError> {
+    let mut g = Builder::new();
+    let step = g.add_node(
+        "step",
+        node::from_fn(|s: Arc<Probe>, _ctx| async move { Ok(Some(ProbeUpdate::Set(s.value + 1))) }),
+    )?;
+    g.add_edge(START, start.to("step", step))?;
+    for branch in branches {
+        g.add_edge(step, branch)?;
+    }
+    g.compile()
+}
+
+/// A loop routed by branches runs until a router routes to `END`: a typed
+/// `START` branch enters it, the loop's string router reads every part of
+/// its view, and a second branch beside it routes nowhere, so the node it
+/// could reach never runs.
+#[tokio::test]
+async fn branches_route_a_loop_until_it_ends() {
+    let mut g = Builder::new();
+    let step = g
+        .add_node(
+            "step",
+            node::from_fn(
+                |s: Arc<Probe>, _ctx| async move { Ok(Some(ProbeUpdate::Set(s.value + 1))) },
+            ),
+        )
+        .unwrap();
+    let log = g
+        .add_node(
+            "log",
+            node::from_fn(|s: Arc<Probe>, ctx: NodeContext<ProbeCtx>| async move {
+                Ok(Some(ProbeUpdate::Log(format!(
+                    "{} at {}",
+                    ctx.context().label,
+                    s.value
+                ))))
+            }),
+        )
+        .unwrap();
+    g.add_edge(
+        START,
+        Branch::new(|r: &Routing<Probe, ProbeCtx>| {
+            if matches!(r.update(), Some(ProbeUpdate::Set(_))) {
+                Next::Again
+            } else {
+                Next::Stop
+            }
+        })
+        .to(Next::Again, step)
+        .to(Next::Stop, END),
+    )
+    .unwrap();
+    g.add_edge(
+        step,
+        Branch::new(|r: &Routing<Probe, ProbeCtx>| {
+            let next = match r.update() {
+                Some(ProbeUpdate::Set(value)) => *value,
+                _ => r.state().value,
+            };
+            let input = matches!(r.task_path().kind(), TaskKind::Input);
+            if next >= 3 || r.remaining_steps() == 0 || input || r.context().label.is_empty() {
+                "stop"
+            } else {
+                "again"
+            }
+        })
+        .to("again", step)
+        .to("stop", END),
+    )
+    .unwrap();
+    g.add_edge(
+        step,
+        Branch::new(|_r: &Routing<Probe, ProbeCtx>| None::<&str>).to("log", log),
+    )
+    .unwrap();
+    g.add_edge(log, END).unwrap();
+    let probe = g
+        .compile()
+        .unwrap()
+        .invoke(
+            ProbeUpdate::Set(0),
+            RunConfig::new(ProbeCtx { label: "probe" }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(probe.value, 3);
+    assert!(probe.log.is_empty());
+}
+
+/// A rejected branch is not added: a branch that maps no key.
+#[test]
+fn a_rejected_branch_is_not_added() {
+    let mut g = Builder::new();
+    let step = g
+        .add_node("step", node::from_fn(|_s, _ctx| async move { Ok(()) }))
+        .unwrap();
+    assert_eq!(
+        g.add_edge(step, Branch::new(|_r: &Routing<Probe, ProbeCtx>| "x")),
+        Err(BuildError::EmptyBranch)
+    );
+}
+
+/// A failing router fails the run with its error, as `Router`, naming its
+/// task: a node's, or the input's for a `START` branch.
+#[tokio::test]
+async fn a_failing_router_fails_the_run() {
+    let failing =
+        || Branch::new(|_r: &Routing<Probe, ProbeCtx>| Err::<&str, BoxError>(Failure.into()));
+    let ok = || Branch::new(|_r: &Routing<Probe, ProbeCtx>| "step");
+    for (start, branches, from_node) in [
+        (ok(), vec![failing().to("x", END)], true),
+        (failing(), Vec::new(), false),
+    ] {
+        let error = branched(start, branches)
+            .unwrap()
+            .invoke(ProbeUpdate::Set(0), RunConfig::default())
+            .await
+            .unwrap_err();
+        let RunError::Router {
+            task_path, source, ..
+        } = &error
+        else {
+            panic!("expected a router error, got {error:?}");
+        };
+        assert!(source.downcast_ref::<Failure>().is_some());
+        assert_eq!(matches!(task_path.kind(), TaskKind::Pull { .. }), from_node);
+    }
+}
+
+/// A key its branch does not map fails the run as `UnknownRoute`, naming
+/// the key and the task: a node's, or the input's for a `START` branch.
+#[tokio::test]
+async fn an_unknown_key_fails_the_run() {
+    let unknown = || Branch::new(|_r: &Routing<Probe, ProbeCtx>| "nowhere");
+    let ok = || Branch::new(|_r: &Routing<Probe, ProbeCtx>| "step");
+    for (start, branches, from_node) in [
+        (ok(), vec![unknown().to("x", END)], true),
+        (unknown(), Vec::new(), false),
+    ] {
+        let error = branched(start, branches)
+            .unwrap()
+            .invoke(ProbeUpdate::Set(0), RunConfig::default())
+            .await
+            .unwrap_err();
+        let RunError::UnknownRoute { task_path, key, .. } = &error else {
+            panic!("expected an unknown route, got {error:?}");
+        };
+        assert_eq!(key, "nowhere");
+        assert_eq!(matches!(task_path.kind(), TaskKind::Pull { .. }), from_node);
+    }
+}
+
+/// A `START` router runs before the input is applied, so its failure is
+/// reported rather than the input's rejection.
+#[tokio::test]
+async fn a_start_router_fails_before_the_input_is_rejected() {
+    let failing =
+        Branch::new(|_r: &Routing<Probe, ProbeCtx>| Err::<&str, BoxError>(Failure.into()));
+    let error = branched(failing, Vec::new())
+        .unwrap()
+        .invoke(ProbeUpdate::Reject, RunConfig::default())
+        .await
+        .unwrap_err();
+    assert!(matches!(error, RunError::Router { .. }), "{error:?}");
+}
+
+/// A router's failure wins over a sibling's rejected update: the step's
+/// updates are never applied.
+#[tokio::test]
+async fn a_router_error_wins_over_a_reduce_error_in_the_same_step() {
+    let mut g = Builder::new();
+    let reject = g
+        .add_node(
+            "b_reject",
+            node::from_fn(|_s, _ctx| async move { Ok(Some(ProbeUpdate::Reject)) }),
+        )
+        .unwrap();
+    let routed = g
+        .add_node("a_routed", node::from_fn(|_s, _ctx| async move { Ok(()) }))
+        .unwrap();
+    g.add_edge(START, reject).unwrap();
+    g.add_edge(START, routed).unwrap();
+    g.add_edge(reject, END).unwrap();
+    g.add_edge(
+        routed,
+        Branch::new(|_r: &Routing<Probe, ProbeCtx>| Err::<&str, BoxError>(Failure.into()))
+            .to("x", END),
+    )
+    .unwrap();
+    let error = g
+        .compile()
+        .unwrap()
+        .invoke(ProbeUpdate::Set(0), RunConfig::default())
+        .await
+        .unwrap_err();
+    assert!(matches!(error, RunError::Router { .. }), "{error:?}");
+}
+
+/// Within a step, the first failing task by name is reported, whether its
+/// node or its router failed: a router's failure before a node's, and a
+/// node's before a router's.
+#[tokio::test]
+async fn the_first_failing_task_wins_whether_node_or_router_failed() {
+    for (router_first, expected_router) in [(true, true), (false, false)] {
+        let (routed_name, failing_name) = if router_first {
+            ("a_routed", "b_failing")
+        } else {
+            ("b_routed", "a_failing")
+        };
+        let mut g = Builder::new();
+        let routed = g
+            .add_node(routed_name, node::from_fn(|_s, _ctx| async move { Ok(()) }))
+            .unwrap();
+        let failing = g
+            .add_node(
+                failing_name,
+                node::from_fn(|_s, _ctx| async move { Err::<(), _>(Failure.into()) }),
+            )
+            .unwrap();
+        g.add_edge(START, routed).unwrap();
+        g.add_edge(START, failing).unwrap();
+        g.add_edge(failing, END).unwrap();
+        g.add_edge(
+            routed,
+            Branch::new(|_r: &Routing<Probe, ProbeCtx>| Err::<&str, BoxError>(Failure.into()))
+                .to("x", END),
+        )
+        .unwrap();
+        let error = g
+            .compile()
+            .unwrap()
+            .invoke(ProbeUpdate::Set(0), RunConfig::default())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            matches!(error, RunError::Router { .. }),
+            expected_router,
+            "{error:?}"
+        );
+        assert_eq!(
+            matches!(error, RunError::Node(_)),
+            !expected_router,
+            "{error:?}"
+        );
+    }
 }

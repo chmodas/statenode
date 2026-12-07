@@ -32,6 +32,7 @@ async fn a_join_waits_for_every_source() {
         successors: vec![Vec::new(), vec![Some(2)], Vec::new(), Vec::new()],
         joins: vec![(vec![0, 2], 3)],
         yields: Vec::new(),
+        branches: Vec::new(),
     };
     let (result, visits) = spec.run(20).await.unwrap();
     assert!(result.is_ok(), "{result:?}");
@@ -56,6 +57,7 @@ async fn separate_joins_into_one_node_are_separate_barriers() {
         ],
         joins: vec![(vec![0, 1], 4), (vec![2, 3], 4)],
         yields: Vec::new(),
+        branches: Vec::new(),
     };
     let (result, visits) = spec.run(20).await.unwrap();
     assert!(result.is_ok(), "{result:?}");
@@ -73,6 +75,7 @@ async fn an_edge_and_a_join_into_one_node_run_it_once() {
         successors: vec![vec![Some(2)], Vec::new(), Vec::new()],
         joins: vec![(vec![0, 1], 2)],
         yields: Vec::new(),
+        branches: Vec::new(),
     };
     let (result, visits) = spec.run(20).await.unwrap();
     assert!(result.is_ok(), "{result:?}");
@@ -98,6 +101,7 @@ async fn a_run_can_end_with_a_partial_barrier() {
         ],
         joins: vec![(vec![0, 3], 4)],
         yields: Vec::new(),
+        branches: Vec::new(),
     };
     let (result, visits) = spec.run(20).await.unwrap();
     assert!(result.is_ok(), "{result:?}");
@@ -117,6 +121,7 @@ async fn a_source_that_reruns_as_its_join_fires_counts_for_the_next_round() {
         successors: vec![Vec::new(), Vec::new(), vec![Some(1)], vec![Some(0)]],
         joins: vec![(vec![0, 1], 3)],
         yields: Vec::new(),
+        branches: Vec::new(),
     };
     let (result, visits) = spec.run(20).await.unwrap();
     assert!(result.is_ok(), "{result:?}");

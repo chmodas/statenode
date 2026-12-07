@@ -12,17 +12,19 @@ mod support {
     pub mod common;
 }
 
-use crate::support::common::{GraphSpec, sorted};
+use crate::support::common::{GraphSpec, RoutedSpec, RouterSpec, sorted};
 
 /// A graph of up to 16 nodes in which every node is reachable: each node but
 /// the first in `order` has an edge from a node before it, or, if `joined`
 /// says so and two nodes come before it, a join of two of them instead, so
-/// some nodes are reached only through a join. On top of those, any node may
-/// fan out to more nodes or to `END`, including back to earlier nodes, so
-/// cycles appear; `START` may lead to more nodes; and more joins may lead
-/// anywhere. Each node yields a random number of times, so the tasks of a
-/// step complete in varying orders. No edge or join is listed twice, since
-/// every list of them is a set.
+/// some nodes are reached only through a join, or, if `routed` says so,
+/// through a branch of its parent, so some are reached only when a router
+/// chooses them. On top of those, any node may fan out to more nodes or to
+/// `END`, including back to earlier nodes, so cycles appear; `START` may lead
+/// to more nodes; more joins may lead anywhere; and more branches may leave
+/// any node or `START`, beside its edges. Each node yields a random number of
+/// times, so the tasks of a step complete in varying orders. No edge or join is
+/// listed twice, since every list of them is a set.
 #[derive(Debug, Arbitrary)]
 struct Case {
     /// The number of nodes.
@@ -44,6 +46,22 @@ struct Case {
     /// when it is reached through a join.
     #[strategy(prop::collection::vec(any::<prop::sample::Index>(), #len))]
     co_parents: Vec<prop::sample::Index>,
+    /// For the `i`th node in `order`, whether its parent reaches it through
+    /// a branch instead of a plain edge, when it is not reached through a
+    /// join.
+    #[strategy(prop::collection::vec(any::<bool>(), #len))]
+    routed: Vec<bool>,
+    /// For each node, how the router of the branch to the nodes it reaches
+    /// that way chooses: its stride, and the most keys it chooses.
+    #[strategy(prop::collection::vec((1usize..5, 0usize..4), #len))]
+    routers: Vec<(usize, usize)>,
+    /// More branches, each its source (0 is `START`, `k` is node `k - 1`),
+    /// its destinations (0 is `END`), and its router's stride and most keys.
+    #[strategy(prop::collection::vec(
+        (0..=#len, prop::collection::vec(0..=#len, 1..4), 1usize..5, 0usize..4),
+        0..3
+    ))]
+    extra_branches: Vec<(usize, Vec<usize>, usize, usize)>,
     /// More joins, each its sources and target by node index; those with
     /// fewer than two sources are dropped.
     #[strategy(prop::collection::btree_set(
@@ -81,6 +99,7 @@ impl Case {
             .filter(|(sources, _)| sources.len() >= 2)
             .cloned()
             .collect();
+        let mut branched: Vec<Vec<Option<usize>>> = vec![Vec::new(); self.len];
         for (i, parent) in self.parents.iter().enumerate().skip(1) {
             let (Some(&parent), Some(&child)) =
                 (self.order.get(parent.index(i)), self.order.get(i))
@@ -96,6 +115,11 @@ impl Case {
             match (self.joined.get(i), co_parent) {
                 (Some(true), Some(co)) => {
                     joins.insert((BTreeSet::from([parent, co]), child));
+                }
+                _ if self.routed.get(i) == Some(&true) => {
+                    if let Some(dests) = branched.get_mut(parent) {
+                        dests.push(Some(child));
+                    }
                 }
                 _ => {
                     if let Some(ends) = successors.get_mut(parent) {
@@ -123,7 +147,37 @@ impl Case {
                 .map(|(sources, target)| (sources.into_iter().collect(), target))
                 .collect(),
             yields: self.yields.clone(),
+            branches: self.branches(branched),
         }
+    }
+
+    /// The branches: from each node, one to the nodes it reaches through a
+    /// branch, and to `END`; then the extra ones.
+    fn branches(&self, branched: Vec<Vec<Option<usize>>>) -> Vec<RoutedSpec> {
+        let router = |(stride, max): (usize, usize)| RouterSpec { stride, max };
+        branched
+            .into_iter()
+            .zip(&self.routers)
+            .enumerate()
+            .filter(|(_, (dests, _))| !dests.is_empty())
+            .map(|(from, (mut dests, &spec))| {
+                dests.push(None);
+                RoutedSpec {
+                    from: Some(from),
+                    dests,
+                    router: router(spec),
+                }
+            })
+            .chain(
+                self.extra_branches
+                    .iter()
+                    .map(|(from, dests, stride, max)| RoutedSpec {
+                        from: from.checked_sub(1),
+                        dests: dests.iter().map(|&k| k.checked_sub(1)).collect(),
+                        router: router((*stride, *max)),
+                    }),
+            )
+            .collect()
     }
 }
 

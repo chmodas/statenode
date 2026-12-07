@@ -1,10 +1,12 @@
-//! [`Topology`]: a graph's names, edges and joins, and every check on them,
-//! and the [`ValidTopology`] it produces.
+//! [`Topology`]: a graph's names, edges, joins and branches, and every check
+//! on them, and the [`ValidTopology`] it produces.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::{BuildError, NodeId, Source, Sources, Target};
+use crate::branch::PathMap;
 use crate::name::{NameError, NodeName};
 use crate::state::ChannelSpec;
 
@@ -40,6 +42,10 @@ pub(crate) struct Topology {
     /// The same joins for duplicate detection: their sources are in name
     /// order, so a join repeated in another order is the same.
     declared_joins: HashSet<Join>,
+    /// Branches, in the order they were added; a branch's index is its
+    /// router's index in the builder. Visible to the builder, whose tests
+    /// check what its `add_edge` records.
+    pub(super) branches: Vec<BranchSpec>,
 }
 
 /// An edge, by node index.
@@ -107,6 +113,7 @@ impl Topology {
             declared: HashSet::new(),
             joins: Vec::new(),
             declared_joins: HashSet::new(),
+            branches: Vec::new(),
         }
     }
 
@@ -143,6 +150,18 @@ impl Topology {
         }
     }
 
+    /// The index of the node `to` leads to, or `None` for `END`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BuildError::ForeignNode`] for a handle from another builder.
+    fn resolve_target(&self, to: Target) -> Result<Option<usize>, BuildError> {
+        match to {
+            Target::Node(node) => self.resolve(node).map(Some),
+            Target::End => Ok(None),
+        }
+    }
+
     /// Records the edge `from → to`, a plain edge or a join.
     ///
     /// # Errors
@@ -169,10 +188,7 @@ impl Topology {
             Source::Start => None,
             Source::Node(node) => Some(self.resolve(node)?),
         };
-        let to = match to {
-            Target::Node(node) => Some(self.resolve(node)?),
-            Target::End => None,
-        };
+        let to = self.resolve_target(to)?;
         let edge = Edge { from, to };
         if !self.declared.insert(edge) {
             return Err(BuildError::DuplicateEdge {
@@ -198,10 +214,7 @@ impl Topology {
             .iter()
             .map(|&node| self.resolve(node))
             .collect::<Result<Vec<usize>, _>>()?;
-        let target = match to {
-            Target::Node(node) => Some(self.resolve(node)?),
-            Target::End => None,
-        };
+        let target = self.resolve_target(to)?;
         let named: Vec<(usize, &NodeName)> = sources
             .iter()
             .filter_map(|&source| self.names.get(source).map(|name| (source, name)))
@@ -231,6 +244,57 @@ impl Topology {
         Ok(())
     }
 
+    /// Records a branch from `from` with the keys and destinations of `map`,
+    /// and returns its index.
+    ///
+    /// # Errors
+    ///
+    /// In this order: [`BuildError::ForeignNode`] for the source, or for
+    /// each source of a join in list order; [`BuildError::BranchFromJoin`]
+    /// for any join; [`BuildError::EmptyBranch`]; for each key in the order
+    /// it was mapped, [`BuildError::ForeignNode`] for its destination, then
+    /// [`BuildError::DuplicateRoute`]; then [`BuildError::MissingRoute`] for
+    /// the first expected key, in order, that is not mapped. A rejected
+    /// branch is not recorded.
+    pub(crate) fn add_branch(&mut self, from: Sources, map: &PathMap) -> Result<usize, BuildError> {
+        let from = match from {
+            Sources::One(Source::Start) => None,
+            Sources::One(Source::Node(node)) => Some(self.resolve(node)?),
+            Sources::Join(sources) => {
+                for &node in &sources {
+                    self.resolve(node)?;
+                }
+                return Err(BuildError::BranchFromJoin);
+            }
+        };
+        if map.entries.is_empty() {
+            return Err(BuildError::EmptyBranch);
+        }
+        let mut routes = Vec::with_capacity(map.entries.len());
+        let mut seen = HashSet::new();
+        for (key, to) in &map.entries {
+            let to = self.resolve_target(*to)?;
+            if !seen.insert(key.as_ref()) {
+                return Err(BuildError::DuplicateRoute {
+                    key: key.clone().into_owned(),
+                });
+            }
+            routes.push((key.clone(), to));
+        }
+        if let Some(&key) = map
+            .expected
+            .into_iter()
+            .flatten()
+            .find(|&&key| !seen.contains(key))
+        {
+            return Err(BuildError::MissingRoute {
+                key: key.to_owned(),
+            });
+        }
+        self.branches.push(BranchSpec { from, routes });
+        Ok(self.branches.len() - 1)
+    }
+
     /// Checks the graph and the state's `channels`, and returns the validated
     /// topology.
     ///
@@ -246,25 +310,25 @@ impl Topology {
             return Err(BuildError::Empty);
         }
 
-        let mut start_targets = Vec::new();
-        let mut outgoing: Vec<Vec<Option<usize>>> = vec![Vec::new(); self.names.len()];
-        for &Edge { from, to } in &self.edges {
-            match from {
-                None => start_targets.push(to),
-                Some(node) => outgoing
-                    .get_mut(node)
-                    .into_iter()
-                    .for_each(|edges| edges.push(to)),
-            }
-        }
-        if start_targets.is_empty() {
+        let len = self.names.len();
+        let (start_targets, outgoing) = adjacency(len, self.edges.iter().map(|e| (e.from, e.to)));
+        let (start_routed, routed) = adjacency(
+            len,
+            self.branches
+                .iter()
+                .flat_map(|branch| branch.routes.iter().map(|&(_, to)| (branch.from, to))),
+        );
+        let start_branches = self.branches.iter().any(|branch| branch.from.is_none());
+        if start_targets.is_empty() && !start_branches {
             return Err(BuildError::NoStartEdge);
         }
 
         let mut by_name: Vec<(&NodeName, usize)> = self.names.iter().zip(0..).collect();
         by_name.sort_unstable();
 
-        let reached = reachable(&start_targets, &outgoing, &self.joins, self.names.len());
+        let starts: Vec<Option<usize>> =
+            start_targets.iter().chain(&start_routed).copied().collect();
+        let reached = reachable(&starts, &[&outgoing, &routed], &self.joins, len);
         let unreachable = by_name
             .iter()
             .find(|&&(_, node)| reached.get(node).is_some_and(|&r| !r));
@@ -281,12 +345,35 @@ impl Topology {
                 .map(|edges| edges.into_iter().flatten().collect())
                 .collect(),
             joins: self.joins,
+            branches: self.branches,
             names: self.names,
         })
     }
 }
 
-/// Which nodes can be reached from `START`, by node index.
+/// The ends of `edges`, each a `(from, to)` pair where `None` is `START` as
+/// a source and `END` as a target: where `START` leads, and where each of
+/// `len` nodes leads, by node index.
+fn adjacency(
+    len: usize,
+    edges: impl Iterator<Item = (Option<usize>, Option<usize>)>,
+) -> (Vec<Option<usize>>, Vec<Vec<Option<usize>>>) {
+    let mut start = Vec::new();
+    let mut outgoing: Vec<Vec<Option<usize>>> = vec![Vec::new(); len];
+    for (from, to) in edges {
+        match from {
+            None => start.push(to),
+            Some(node) => outgoing
+                .get_mut(node)
+                .into_iter()
+                .for_each(|edges| edges.push(to)),
+        }
+    }
+    (start, outgoing)
+}
+
+/// Which nodes can be reached from `START`, by node index, following each
+/// adjacency in `outgoing` (static edges, and branches' destinations).
 ///
 /// A join's target is reached once every one of its sources is: each join
 /// counts down as its sources are first reached, and at zero reaches its
@@ -294,7 +381,7 @@ impl Topology {
 /// linear in the nodes, edges and join sources.
 fn reachable(
     start_targets: &[Option<usize>],
-    outgoing: &[Vec<Option<usize>>],
+    outgoing: &[&[Vec<Option<usize>>]],
     joins: &[Join],
     len: usize,
 ) -> Vec<bool> {
@@ -318,7 +405,9 @@ fn reachable(
             .get_mut(node)
             .is_some_and(|seen| !std::mem::replace(seen, true));
         if first_visit {
-            pending.extend(outgoing.get(node).into_iter().flatten().flatten().copied());
+            for edges in outgoing {
+                pending.extend(edges.get(node).into_iter().flatten().flatten().copied());
+            }
             for &index in joins_of.get(node).into_iter().flatten() {
                 let complete = waiting.get_mut(index).is_some_and(|left| {
                     *left -= 1;
@@ -374,6 +463,20 @@ pub(crate) struct ValidTopology {
     /// The joins, in the order they were declared, each with its sources in
     /// name order.
     pub(crate) joins: Vec<Join>,
+    /// The branches, in the order they were declared. Their destinations
+    /// are in neither `start` nor `successors`: they run only when routed
+    /// to.
+    pub(crate) branches: Vec<BranchSpec>,
+}
+
+/// A branch: its source, and each of its keys with its destination.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct BranchSpec {
+    /// The node the branch leaves, or `None` for `START`.
+    pub(crate) from: Option<usize>,
+    /// Each key and the node it leads to, or `None` for `END`, in the order
+    /// they were mapped.
+    pub(crate) routes: Vec<(Cow<'static, str>, Option<usize>)>,
 }
 
 #[cfg(test)]
@@ -479,6 +582,7 @@ mod tests {
             declared: HashSet::new(),
             joins: Vec::new(),
             declared_joins: HashSet::new(),
+            branches: Vec::new(),
         };
         // Node 0 exists in both builders, so only the tag tells them apart.
         let own = NodeId {
@@ -841,6 +945,248 @@ mod tests {
         );
     }
 
+    // --- add_branch ----------------------------------------------------------
+
+    /// Keys a branch maps, with unusual characters.
+    const KEYS: &[&str] = &["tools", "done", "", "naïve key", "a\"b", "⚙"];
+
+    /// A path map of `entries`, which must map every key of `expected`.
+    fn path_map(
+        entries: &[(&'static str, Target)],
+        expected: Option<&'static [&'static str]>,
+    ) -> PathMap {
+        PathMap {
+            entries: entries
+                .iter()
+                .map(|&(key, to)| (Cow::Borrowed(key), to))
+                .collect(),
+            expected,
+        }
+    }
+
+    /// A valid branch, in [`build`]'s encoding: 0 is `START` as the source
+    /// and `END` as a destination, `k` is node `k - 1`.
+    #[derive(Debug, Clone, test_strategy::Arbitrary)]
+    struct BranchCase {
+        /// How many nodes the topology has.
+        #[strategy(1_usize..5)]
+        len: usize,
+        /// The source.
+        #[strategy(0..=#len)]
+        from: usize,
+        /// The distinct keys, by index into [`KEYS`], in the order mapped.
+        #[strategy(
+            prop::sample::subsequence((0..KEYS.len()).collect::<Vec<_>>(), 1..=KEYS.len())
+                .prop_shuffle()
+        )]
+        keys: Vec<usize>,
+        /// Each key's destination.
+        #[strategy(prop::collection::vec(0..=#len, KEYS.len()))]
+        dests: Vec<usize>,
+        /// Whether the branch must map exactly its keys, as a `Route` type's
+        /// would, declared in reverse order.
+        closed: bool,
+    }
+
+    impl BranchCase {
+        /// The keys, in the order mapped.
+        fn keys(&self) -> Vec<&'static str> {
+            self.keys.iter().map(|&key| KEYS[key]).collect()
+        }
+
+        /// The topology, its node handles, and the branch's source and path
+        /// map.
+        fn build(&self) -> (Topology, Vec<NodeId>, Sources, PathMap) {
+            let names: Vec<String> = (0..self.len).map(|i| format!("n{i}")).collect();
+            let (t, ids) = topology(&names.iter().map(String::as_str).collect::<Vec<_>>());
+            let sources: Vec<Source> = std::iter::once(Source::Start)
+                .chain(ids.iter().copied().map(Source::Node))
+                .collect();
+            let targets: Vec<Target> = std::iter::once(Target::End)
+                .chain(ids.iter().copied().map(Target::Node))
+                .collect();
+            let entries: Vec<(&'static str, Target)> = self
+                .keys()
+                .into_iter()
+                .zip(&self.dests)
+                .map(|(key, &to)| (key, targets[to]))
+                .collect();
+            let declared: &'static [&'static str] =
+                Vec::leak(self.keys().into_iter().rev().collect());
+            let map = path_map(&entries, self.closed.then_some(declared));
+            (t, ids, sources[self.from].into(), map)
+        }
+    }
+
+    /// A valid branch is recorded as given, and again if added twice: its
+    /// source, and each key with its destination in the order mapped,
+    /// `START` and `END` as `None`.
+    #[proptest]
+    fn records_a_valid_branch(case: BranchCase) {
+        let (mut t, _, from, map) = case.build();
+        prop_assert_eq!(t.add_branch(from.clone(), &map), Ok(0));
+        prop_assert_eq!(t.add_branch(from, &map), Ok(1));
+        let routes: Vec<(Cow<'static, str>, Option<usize>)> = case
+            .keys()
+            .into_iter()
+            .zip(&case.dests)
+            .map(|(key, &to)| (Cow::Borrowed(key), to.checked_sub(1)))
+            .collect();
+        let expected = BranchSpec {
+            from: case.from.checked_sub(1),
+            routes,
+        };
+        prop_assert_eq!(&t.branches, &vec![expected.clone(), expected]);
+    }
+
+    /// A handle from another builder is rejected as the source, among a
+    /// join's sources, or as the last destination, and nothing is recorded.
+    #[proptest]
+    fn rejects_a_foreign_handle_anywhere(case: BranchCase) {
+        let (mut t, ids, from, map) = case.build();
+        let foreign = NodeId {
+            index: 0,
+            builder: t.tag.wrapping_add(1),
+        };
+        let mut foreign_last = map.clone();
+        let last = foreign_last.entries.len() - 1;
+        foreign_last.entries[last].1 = Target::Node(foreign);
+        for (from, map) in [
+            (Sources::One(Source::Node(foreign)), &map),
+            (Sources::Join(vec![ids[0], foreign]), &map),
+            (from, &foreign_last),
+        ] {
+            prop_assert_eq!(t.add_branch(from, map), Err(BuildError::ForeignNode));
+        }
+        prop_assert!(t.branches.is_empty());
+    }
+
+    /// A branch from any join is rejected, whatever its sources: none, one,
+    /// repeated or many. The join with no sources is tried on every case.
+    #[proptest]
+    fn rejects_any_branch_from_a_join(
+        case: BranchCase,
+        #[strategy(prop::collection::vec(0..4_usize, 1..4))] sources: Vec<usize>,
+    ) {
+        let (mut t, ids, _, map) = case.build();
+        let sources = sources.iter().map(|&i| ids[i % ids.len()]).collect();
+        for sources in [Vec::new(), sources] {
+            prop_assert_eq!(
+                t.add_branch(Sources::Join(sources), &map),
+                Err(BuildError::BranchFromJoin)
+            );
+        }
+        prop_assert!(t.branches.is_empty());
+    }
+
+    /// A branch that maps no key is rejected, from a node or `START`, open or
+    /// closed.
+    #[proptest]
+    fn rejects_an_empty_branch(case: BranchCase) {
+        let (mut t, _, from, mut map) = case.build();
+        map.entries.clear();
+        prop_assert_eq!(t.add_branch(from, &map), Err(BuildError::EmptyBranch));
+        prop_assert!(t.branches.is_empty());
+    }
+
+    /// A key mapped a second time, anywhere after the first, is rejected,
+    /// naming it.
+    #[proptest]
+    fn rejects_a_repeated_key(
+        case: BranchCase,
+        repeat: prop::sample::Index,
+        at: prop::sample::Index,
+    ) {
+        let (mut t, _, from, mut map) = case.build();
+        let original = repeat.index(map.entries.len());
+        let copy = map.entries[original].clone();
+        let at = original + 1 + at.index(map.entries.len() - original);
+        map.entries.insert(at, copy.clone());
+        prop_assert_eq!(
+            t.add_branch(from, &map),
+            Err(BuildError::DuplicateRoute {
+                key: copy.0.into_owned()
+            })
+        );
+        prop_assert!(t.branches.is_empty());
+    }
+
+    /// A branch that leaves out keys its type declares is rejected, naming
+    /// the first left out in the declared order, wherever the left-out keys
+    /// fall among the mapped ones.
+    #[proptest]
+    fn rejects_the_first_missing_key(
+        case: BranchCase,
+        first: prop::sample::Index,
+        second: prop::sample::Index,
+    ) {
+        let (mut t, _, from, mut map) = case.build();
+        let mut declared = case.keys();
+        declared.insert(first.index(declared.len() + 1), "left out");
+        declared.insert(second.index(declared.len() + 1), "also left out");
+        let missing = declared
+            .iter()
+            .find(|key| key.contains("left out"))
+            .map(|&key| key.to_owned());
+        map.expected = Some(Vec::leak(declared));
+        prop_assert_eq!(
+            t.add_branch(from, &map).err(),
+            missing.map(|key| BuildError::MissingRoute { key })
+        );
+        prop_assert!(t.branches.is_empty());
+    }
+
+    /// When a branch fails several checks, the first in the documented order
+    /// is reported. Each case below also fails every later check it can.
+    #[test]
+    fn reports_the_first_branch_check_that_fails() {
+        let (mut t, ids) = four();
+        let foreign = NodeId {
+            index: 0,
+            builder: t.tag.wrapping_add(1),
+        };
+        let (a, b) = (ids[0], ids[1]);
+        let closed: Option<&'static [&'static str]> = Some(&["x", "y", "z"]);
+        let broken = path_map(&[("x", Target::Node(foreign)), ("x", Target::End)], closed);
+        // A foreign source, then a join, no keys, a foreign destination, a
+        // repeated key and a missing key.
+        assert_eq!(
+            t.add_branch(Sources::Join(vec![foreign]), &path_map(&[], closed)),
+            Err(BuildError::ForeignNode)
+        );
+        assert_eq!(
+            t.add_branch(Sources::Join(vec![a, b]), &path_map(&[], closed)),
+            Err(BuildError::BranchFromJoin)
+        );
+        assert_eq!(
+            t.add_branch(Source::Node(a).into(), &path_map(&[], closed)),
+            Err(BuildError::EmptyBranch)
+        );
+        assert_eq!(
+            t.add_branch(Source::Node(a).into(), &broken),
+            Err(BuildError::ForeignNode)
+        );
+        assert_eq!(
+            t.add_branch(
+                Source::Start.into(),
+                &path_map(&[("x", Target::End), ("x", Target::End)], closed)
+            ),
+            Err(BuildError::DuplicateRoute {
+                key: "x".to_owned()
+            })
+        );
+        assert_eq!(
+            t.add_branch(
+                Source::Start.into(),
+                &path_map(&[("x", Target::End)], closed)
+            ),
+            Err(BuildError::MissingRoute {
+                key: "y".to_owned()
+            })
+        );
+        assert!(t.branches.is_empty());
+    }
+
     // --- validate ------------------------------------------------------------
 
     /// Channel names for the properties, valid and invalid; `validate_name`
@@ -1174,6 +1520,110 @@ mod tests {
         prop_assert_eq!(&valid.joins[0].sources, &by_name);
     }
 
+    /// A link of [`mixed_chain`]: its source by node index, `None` for
+    /// `START`, its destination, and whether it is a branch.
+    type Link = (Option<usize>, usize, bool);
+
+    /// A chain from `START` through every node, each link a plain edge or
+    /// a branch, alternately, and cut before node `cut` (none cut when it is
+    /// the length): the topology, and the links that were added.
+    fn mixed_chain(names: &[String], shift: usize, cut: usize) -> (Topology, Vec<Link>) {
+        let (mut t, ids) = topology(&names.iter().map(String::as_str).collect::<Vec<_>>());
+        let mut links = Vec::new();
+        for to in (0..names.len()).filter(|&to| to != cut) {
+            let from = to.checked_sub(1);
+            let source = from.map_or(Source::Start, |from| Source::Node(ids[from]));
+            let branch = (to + shift).is_multiple_of(2);
+            if branch {
+                let map = path_map(
+                    &[("next", Target::Node(ids[to])), ("stop", Target::End)],
+                    None,
+                );
+                t.add_branch(source.into(), &map).unwrap();
+            } else {
+                t.add_edge(source.into(), Target::Node(ids[to])).unwrap();
+            }
+            links.push((from, to, branch));
+        }
+        (t, links)
+    }
+
+    /// Branch destinations count as reachable, as plain edges do: a chain of
+    /// both validates, and cutting it anywhere after `START` reports the
+    /// first node by name past the cut.
+    #[proptest]
+    fn branches_reach_their_destinations(
+        #[strategy(Just((0..6).collect::<Vec<usize>>()).prop_shuffle())] order: Vec<usize>,
+        #[strategy(0..2_usize)] shift: usize,
+        #[strategy(1..=#order.len())] cut: usize,
+    ) {
+        let names = names(&order);
+        let (t, _) = mixed_chain(&names, shift, cut);
+        let first_past_cut = names
+            .get(cut..)
+            .into_iter()
+            .flatten()
+            .min()
+            .map(|n| name(n));
+        prop_assert_eq!(
+            t.validate(Ok(Vec::new())).err(),
+            first_past_cut.map(|node| BuildError::Unreachable { node })
+        );
+    }
+
+    /// Branch destinations stay out of the static `start` and `successors`,
+    /// which the engine writes unconditionally; the branches are kept, in
+    /// order, with `END` as `None`.
+    #[proptest]
+    fn branches_stay_out_of_the_static_edges(
+        #[strategy(Just((0..6).collect::<Vec<usize>>()).prop_shuffle())] order: Vec<usize>,
+        #[strategy(0..2_usize)] shift: usize,
+    ) {
+        let names = names(&order);
+        let (t, links) = mixed_chain(&names, shift, names.len());
+        let valid = t.validate(Ok(Vec::new())).unwrap();
+        let static_link = |&&(from, to, branch): &&Link| (!branch).then_some((from, to));
+        let start: Vec<usize> = links
+            .iter()
+            .filter_map(|link| static_link(&link))
+            .filter_map(|(from, to)| from.is_none().then_some(to))
+            .collect();
+        prop_assert_eq!(&valid.start, &start);
+        for (node, successors) in valid.successors.iter().enumerate() {
+            let expected: Vec<usize> = links
+                .iter()
+                .filter_map(|link| static_link(&link))
+                .filter_map(|(from, to)| (from == Some(node)).then_some(to))
+                .collect();
+            prop_assert_eq!(successors, &expected);
+        }
+        let branches: Vec<BranchSpec> = links
+            .iter()
+            .filter(|&&(_, _, branch)| branch)
+            .map(|&(from, to, _)| BranchSpec {
+                from,
+                routes: vec![("next".into(), Some(to)), ("stop".into(), None)],
+            })
+            .collect();
+        prop_assert_eq!(valid.branches, branches);
+    }
+
+    /// A branch from `START` counts as a start edge, even one that routes
+    /// only to `END`: what fails next is reachability, not `NoStartEdge`.
+    #[test]
+    fn a_start_branch_counts_as_a_start_edge() {
+        let (mut t, _) = topology(&["a"]);
+        t.add_branch(
+            Source::Start.into(),
+            &path_map(&[("done", Target::End)], None),
+        )
+        .unwrap();
+        assert_eq!(
+            t.validate(Ok(Vec::new())).err(),
+            Some(BuildError::Unreachable { node: name("a") })
+        );
+    }
+
     // --- reachable -----------------------------------------------------------
 
     /// Reachability marks exactly the nodes `START` leads to, through cycles,
@@ -1220,7 +1670,7 @@ mod tests {
             expected[node] = true;
         }
         prop_assert_eq!(
-            reachable(&[Some(inside[0]), None], &outgoing, &[], n),
+            reachable(&[Some(inside[0]), None], &[&outgoing], &[], n),
             expected
         );
     }
@@ -1233,7 +1683,7 @@ mod tests {
             .map(|i| vec![if i + 1 < len { Some(i + 1) } else { None }])
             .collect();
         assert!(
-            reachable(&[Some(0)], &outgoing, &[], len)
+            reachable(&[Some(0)], &[&outgoing], &[], len)
                 .into_iter()
                 .all(|r| r)
         );
@@ -1264,7 +1714,7 @@ mod tests {
             },
         ];
         assert_eq!(
-            reachable(&[Some(0)], &outgoing, &joins, 5),
+            reachable(&[Some(0)], &[&outgoing], &joins, 5),
             vec![true, true, true, false, false]
         );
     }

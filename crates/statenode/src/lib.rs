@@ -4,9 +4,13 @@
 //! A graph is a typed [`State`], a set of nodes that read a snapshot of the
 //! state and return updates, and edges between them. In each superstep, the
 //! nodes an edge leads to from the nodes that completed in the previous one,
-//! and the nodes whose joins (`add_edge([a, b], c)`) have heard from every
-//! source, run against the same snapshot, and their updates are applied
-//! together, in [`TaskPath`] order.
+//! the nodes whose joins (`add_edge([a, b], c)`) have heard from every
+//! source, and the nodes a [`Branch`]'s router chose, run against the same
+//! snapshot, and their updates are applied together, in [`TaskPath`] order.
+//!
+//! A branch makes an edge conditional: its router reads the state and its
+//! own task's update, and returns route keys, each mapped to a declared
+//! destination, so a run can loop until it is done, or end early.
 #![cfg_attr(
     feature = "derive",
     doc = r#"
@@ -78,6 +82,7 @@ implementation for a struct.
 //! }));
 //! ```
 
+mod branch;
 mod builder;
 mod config;
 mod engine;
@@ -89,6 +94,7 @@ mod task;
 #[cfg(test)]
 mod testing;
 
+pub use branch::{Branch, Edge, IntoRoutes, Route, RouteKey, Routes, Routing};
 pub use builder::{
     BuildError, END, End, GraphBuilder, NodeId, START, Source, Sources, Start, Target,
 };
@@ -98,6 +104,132 @@ pub use name::{MAX_NAME_LEN, NameError, NodeName};
 #[doc(inline)]
 pub use node::{BoxError, NodeContext, NodeError, NodeInput, NodeOutput};
 pub use state::{ChannelSpec, ReduceError, State};
+/// Derives [`Route`](trait@Route) for an enum whose variants have no
+/// fields, so a [`Branch`]'s router can return its variants as route keys.
+///
+/// Each variant is one key: its name in snake case, without any `r#`, or the
+/// string `#[route(key = "..")]` on the variant gives. In snake case, an `_`
+/// goes before an uppercase character that follows a lowercase letter or a
+/// digit, or that follows an uppercase one and precedes a lowercase one, and
+/// everything is lowercased: `Tools` is `tools`, `HTTPRequest` is
+/// `http_request`, and `V2Beta` is `v2_beta`. `KEYS` lists every key in
+/// declaration order, so a branch over the enum must map them all.
+///
+/// Discriminants are allowed and ignored, and const parameters are kept.
+///
+/// # Example
+///
+/// ```
+/// use statenode::{Branch, BuildError, END, GraphBuilder, Route, Routing, START, node};
+/// # use statenode::{ChannelSpec, ReduceError, State, TaskPath};
+/// # #[derive(Clone, Default)]
+/// # struct Agent { tool_calls: u32 }
+/// # impl State for Agent {
+/// #     type Update = ();
+/// #     fn channels(&self) -> Result<Vec<ChannelSpec>, statenode::NameError> { Ok(Vec::new()) }
+/// #     fn apply_step(&mut self, _: Vec<(TaskPath, ())>) -> Result<(), ReduceError> { Ok(()) }
+/// # }
+///
+/// #[derive(Route)]
+/// enum Next {
+///     CallTools,
+///     #[route(key = "finish")]
+///     Done,
+/// }
+///
+/// assert_eq!(Next::KEYS, ["call_tools", "finish"]);
+///
+/// let mut g = GraphBuilder::<Agent>::new();
+/// let agent = g.add_node("agent", node::from_fn(|_s, _ctx| async move { Ok(()) }))?;
+/// let tools = g.add_node("tools", node::from_fn(|_s, _ctx| async move { Ok(()) }))?;
+/// g.add_edge(START, agent)?;
+/// g.add_edge(tools, agent)?;
+/// let route = |r: &Routing<Agent>| {
+///     if r.state().tool_calls > 0 { Next::CallTools } else { Next::Done }
+/// };
+/// // Every key must be mapped.
+/// assert_eq!(
+///     g.add_edge(agent, Branch::new(route).to(Next::Done, END)),
+///     Err(BuildError::MissingRoute { key: "call_tools".to_owned() })
+/// );
+/// g.add_edge(agent, Branch::new(route).to(Next::CallTools, tools).to(Next::Done, END))?;
+/// let graph = g.compile()?;
+/// # Ok::<(), BuildError>(())
+/// ```
+///
+/// # Compile errors
+///
+/// Every problem is reported at once, each at the input it is about. The
+/// derive takes only an enum:
+///
+/// ```compile_fail
+/// #[derive(statenode::Route)]
+/// struct Next;
+/// ```
+///
+/// whose variants have no fields:
+///
+/// ```compile_fail
+/// #[derive(statenode::Route)]
+/// enum Next {
+///     Tool(String),
+/// }
+/// ```
+///
+/// `#[route]` goes on a variant, and names one key, as a string:
+///
+/// ```compile_fail
+/// #[derive(statenode::Route)]
+/// #[route(key = "next")]
+/// enum Next {
+///     Done,
+/// }
+/// ```
+///
+/// ```compile_fail
+/// #[derive(statenode::Route)]
+/// enum Next {
+///     #[route(name = "done")]
+///     Done,
+/// }
+/// ```
+///
+/// ```compile_fail
+/// #[derive(statenode::Route)]
+/// enum Next {
+///     #[route(key = done)]
+///     Done,
+/// }
+/// ```
+///
+/// ```compile_fail
+/// #[derive(statenode::Route)]
+/// enum Next {
+///     #[route(key = "done", key = "finish")]
+///     Done,
+/// }
+/// ```
+///
+/// ```compile_fail
+/// #[derive(statenode::Route)]
+/// enum Next {
+///     #[route()]
+///     Done,
+/// }
+/// ```
+///
+/// Two variants cannot share a key, whether written or derived from their
+/// names:
+///
+/// ```compile_fail
+/// #[derive(statenode::Route)]
+/// enum Next {
+///     HttpRequest,
+///     HTTPRequest,
+/// }
+/// ```
+#[cfg(feature = "derive")]
+pub use statenode_macros::Route;
 /// Derives [`State`](trait@State) for a struct with named fields, with its
 /// update type and the conversion of an update into a [`NodeOutput`].
 ///
