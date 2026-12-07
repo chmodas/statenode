@@ -7,11 +7,15 @@
 mod error;
 mod topology;
 
+use crate::branch::{BoxRouter, Edge, EdgeKind};
 use crate::engine::CompiledGraph;
 use crate::node::{self, BoxError, BoxNode, NodeInput, NodeOutput};
 use crate::state::State;
 
 pub use error::BuildError;
+/// Named only by the scheduler's tests, which build validated topologies.
+#[cfg(test)]
+pub(crate) use topology::BranchSpec;
 /// Named only by the scheduler's tests, which build validated topologies.
 #[cfg(test)]
 pub(crate) use topology::Join;
@@ -154,6 +158,9 @@ pub struct GraphBuilder<S: State, C = ()> {
     topology: Topology,
     /// The nodes, in the order they were added.
     nodes: Vec<BoxNode<S, C>>,
+    /// The branches' routers, by branch index: one per branch the topology
+    /// records, in the same order.
+    routers: Vec<BoxRouter<S, C>>,
 }
 
 impl<S: State + Default, C> GraphBuilder<S, C> {
@@ -164,6 +171,7 @@ impl<S: State + Default, C> GraphBuilder<S, C> {
             initial: S::default(),
             topology: Topology::new(),
             nodes: Vec::new(),
+            routers: Vec::new(),
         }
     }
 }
@@ -276,6 +284,18 @@ impl<S: State, C: Send + Sync + 'static> GraphBuilder<S, C> {
     /// concurrently in the next superstep, against the same state, and a node
     /// that several edges lead to runs once.
     ///
+    /// # Branches
+    ///
+    /// With a [`Branch`](crate::Branch) as `to`, the edge is conditional: each
+    /// time `from` completes, the branch's router chooses which of its
+    /// destinations run next, by returning their keys. A branch may leave a
+    /// node or [`START`], but not a join. A node may have several branches,
+    /// and branches beside plain edges and joins: all of them fire. Its
+    /// routers run in the order they were added, each seeing the same view.
+    /// What a node's routers return does not change which joins it counts
+    /// towards: a node that ran has arrived at its joins, even if it routes
+    /// nowhere.
+    ///
     /// # Joins
     ///
     /// With several nodes as `from`, such as `[a, b]`, the edge is a join: it
@@ -301,8 +321,19 @@ impl<S: State, C: Send + Sync + 'static> GraphBuilder<S, C> {
     /// [`DuplicateJoinSource`](BuildError::DuplicateJoinSource) and
     /// [`JoinToEnd`](BuildError::JoinToEnd); then
     /// [`BuildError::DuplicateEdge`] if the same edge was already added, a
-    /// join counting as the same whatever the order of its sources. A rejected
-    /// edge is not added.
+    /// join counting as the same whatever the order of its sources.
+    ///
+    /// A branch is checked in this order instead: [`BuildError::ForeignNode`]
+    /// for the source, or each source of a join;
+    /// [`BranchFromJoin`](BuildError::BranchFromJoin) for any join;
+    /// [`EmptyBranch`](BuildError::EmptyBranch); for each key, in the order
+    /// it was mapped, [`ForeignNode`](BuildError::ForeignNode) for its
+    /// destination, then [`DuplicateRoute`](BuildError::DuplicateRoute); then
+    /// [`MissingRoute`](BuildError::MissingRoute) for the first key its
+    /// [`Route`](trait@crate::Route) type declares that it leaves out. A branch is
+    /// never a duplicate edge, even of another branch.
+    ///
+    /// A rejected edge is not added.
     ///
     /// # Examples
     ///
@@ -383,12 +414,60 @@ impl<S: State, C: Send + Sync + 'static> GraphBuilder<S, C> {
     /// let graph = g.compile()?;
     /// # Ok::<(), BuildError>(())
     /// ```
+    ///
+    /// A branch from [`START`]: the router chooses where the run begins, here
+    /// from the input.
+    ///
+    /// ```
+    /// use statenode::{Branch, BuildError, END, GraphBuilder, Routing, START, node};
+    /// # use statenode::{ChannelSpec, ReduceError, State, TaskPath};
+    /// # #[derive(Clone, Default)]
+    /// # struct Query;
+    /// # impl State for Query {
+    /// #     type Update = String;
+    /// #     fn channels(&self) -> Result<Vec<ChannelSpec>, statenode::NameError> { Ok(Vec::new()) }
+    /// #     fn apply_step(&mut self, _: Vec<(TaskPath, String)>) -> Result<(), ReduceError> { Ok(()) }
+    /// # }
+    ///
+    /// let mut g = GraphBuilder::<Query>::new();
+    /// let search = g.add_node("search", node::from_fn(|_s, _ctx| async move { Ok(()) }))?;
+    /// let answer = g.add_node("answer", node::from_fn(|_s, _ctx| async move { Ok(()) }))?;
+    /// g.add_edge(
+    ///     START,
+    ///     Branch::new(|r: &Routing<Query>| {
+    ///         if r.update().is_some_and(|q| q.ends_with('?')) { "search" } else { "answer" }
+    ///     })
+    ///     .to("search", search)
+    ///     .to("answer", answer),
+    /// )?;
+    /// g.add_edge(search, answer)?;
+    /// g.add_edge(answer, END)?;
+    /// assert_eq!(
+    ///     g.add_edge(answer, Branch::new(|_r: &Routing<Query>| "x").to("x", END).to("x", search)),
+    ///     Err(BuildError::DuplicateRoute { key: "x".to_owned() })
+    /// );
+    /// let graph = g.compile()?;
+    /// # Ok::<(), BuildError>(())
+    /// ```
     pub fn add_edge(
         &mut self,
         from: impl Into<Sources>,
-        to: impl Into<Target>,
+        to: impl Into<Edge<S, C>>,
     ) -> Result<(), BuildError> {
-        self.topology.add_edge(from.into(), to.into())
+        self.add_any_edge(from.into(), to.into())
+    }
+
+    /// [`add_edge`](Self::add_edge), once its ends are converted: one
+    /// instantiation for every kind of edge.
+    fn add_any_edge(&mut self, from: Sources, to: Edge<S, C>) -> Result<(), BuildError> {
+        match to.0 {
+            EdgeKind::Target(target) => self.topology.add_edge(from, target),
+            EdgeKind::Branch(router, map) => {
+                self.topology.add_branch(from, &map)?;
+                self.routers.push(router);
+                Ok(())
+            }
+        }
     }
 
     /// Validates the graph and compiles it into a [`CompiledGraph`].
@@ -406,7 +485,12 @@ impl<S: State, C: Send + Sync + 'static> GraphBuilder<S, C> {
     /// repeated. Duplicates are only checked once every name is valid.
     pub fn compile(self) -> Result<CompiledGraph<S, C>, BuildError> {
         let wiring = self.topology.validate(self.initial.channels())?;
-        Ok(CompiledGraph::new(self.initial, self.nodes, wiring))
+        Ok(CompiledGraph::new(
+            self.initial,
+            self.nodes,
+            self.routers,
+            wiring,
+        ))
     }
 }
 
@@ -421,6 +505,7 @@ mod tests {
 
     use super::*;
     use crate::MAX_NAME_LEN;
+    use crate::branch::{Branch, Routing};
     use crate::name::{NodeName, validate_name};
     use crate::testing::{Counter, INVALID_NAME, invalid_name, noop, valid_name};
 
@@ -571,6 +656,46 @@ mod tests {
             }]
         );
         assert_eq!(g.topology.edges, Vec::new());
+    }
+
+    /// A branch is recorded in the topology and its router beside it, at the
+    /// same index; a rejected branch records neither; a fixed `Target` is a
+    /// plain edge.
+    #[test]
+    fn add_edge_records_branches_with_their_routers() {
+        let mut g = GraphBuilder::<Counter>::new();
+        let a = g.add_node("a", node::from_fn(noop)).unwrap();
+        g.add_edge(START, Branch::new(|_r: &Routing<Counter>| "a").to("a", a))
+            .unwrap();
+        g.add_edge(a, Target::End).unwrap();
+        assert_eq!(
+            g.add_edge(a, Branch::new(|_r: &Routing<Counter>| "x")),
+            Err(BuildError::EmptyBranch)
+        );
+        g.add_edge(
+            a,
+            Branch::new(|_r: &Routing<Counter>| "stop").to("stop", END),
+        )
+        .unwrap();
+        assert_eq!(g.topology.branches.len(), 2);
+        assert_eq!(g.routers.len(), 2);
+        assert_eq!(g.topology.branches[1].from, Some(0));
+        assert_eq!(g.topology.edges.len(), 1);
+        let state = Counter::default();
+        let path = crate::task::TaskPath::input();
+        let view = Routing::new(&state, None, 0, &(), &path);
+        let keys: Vec<Vec<String>> = g
+            .routers
+            .iter()
+            .map(|router| {
+                router(&view)
+                    .unwrap()
+                    .iter()
+                    .map(ToOwned::to_owned)
+                    .collect()
+            })
+            .collect();
+        assert_eq!(keys, [["a"], ["stop"]]);
     }
 
     /// `compile` reports a join's target as unreachable while one of its

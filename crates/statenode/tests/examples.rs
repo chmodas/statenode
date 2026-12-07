@@ -4,8 +4,8 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use statenode::{
-    BoxError, ChannelSpec, END, GraphBuilder, NameError, NodeContext, ReduceError, RunConfig,
-    RunError, START, State, TaskPath, node, reducer,
+    BoxError, Branch, ChannelSpec, END, GraphBuilder, NameError, NodeContext, ReduceError, Route,
+    Routing, RunConfig, RunError, START, State, TaskPath, node, reducer,
 };
 
 /// Helpers shared with the other test binaries.
@@ -392,4 +392,222 @@ async fn two_researchers_joined_by_a_writer() {
         .await
         .unwrap();
     assert_eq!(report.drafts, ["alpha found A; beta found B"]);
+}
+
+/// An agent's conversation: the messages so far, and the tool calls the
+/// last model reply asked for.
+#[derive(Debug, Clone, Default, State)]
+struct Chat {
+    /// Every message, in order.
+    #[reducer(append)]
+    messages: Vec<String>,
+    /// The tool calls still to make.
+    pending: u32,
+}
+
+/// Where the agent goes after a model reply.
+#[derive(Route)]
+enum Next {
+    /// Run the tools the reply asked for.
+    Tools,
+    /// Answer.
+    Done,
+}
+
+/// The agent loop: the model asks for tools until it has what it needs,
+/// then answers. A typed branch out of the model routes by the reply it
+/// just wrote, which is its own update.
+#[tokio::test]
+async fn an_agent_calls_tools_until_it_can_answer() {
+    let mut g = GraphBuilder::<Chat>::new();
+    let model = g
+        .add_node(
+            "model",
+            node::from_fn(|s: Arc<Chat>, _ctx| async move {
+                let calls = 2_u32.saturating_sub(u32::try_from(s.messages.len() / 2)?);
+                let reply = if calls > 0 {
+                    "call a tool"
+                } else {
+                    "the answer"
+                };
+                Ok(ChatUpdate::default()
+                    .messages([reply.to_owned()])
+                    .pending(calls))
+            }),
+        )
+        .unwrap();
+    let tools = g
+        .add_node(
+            "tools",
+            node::from_fn(|_s, _ctx| async move {
+                Ok(ChatUpdate::default().messages(["a tool result".to_owned()]))
+            }),
+        )
+        .unwrap();
+    g.add_edge(START, model).unwrap();
+    g.add_edge(
+        model,
+        Branch::new(
+            |r: &Routing<Chat>| match r.update().and_then(|u| u.pending) {
+                Some(calls) if calls > 0 => Next::Tools,
+                _ => Next::Done,
+            },
+        )
+        .to(Next::Tools, tools)
+        .to(Next::Done, END),
+    )
+    .unwrap();
+    g.add_edge(tools, model).unwrap();
+
+    let chat = g
+        .compile()
+        .unwrap()
+        .invoke(ChatUpdate::default(), RunConfig::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        chat.messages,
+        [
+            "call a tool",
+            "a tool result",
+            "call a tool",
+            "a tool result",
+            "the answer"
+        ]
+    );
+}
+
+/// A draft revised until it is good enough: a branch from the node back to
+/// itself, and to `END` once done.
+#[tokio::test]
+async fn a_draft_is_revised_until_done() {
+    let mut g = GraphBuilder::<Counter>::new();
+    let revise = g
+        .add_node(
+            "revise",
+            node::from_fn(|s: Arc<Counter>, _ctx| async move {
+                Ok(Some(CounterUpdate {
+                    count: Some(s.count + 1),
+                }))
+            }),
+        )
+        .unwrap();
+    g.add_edge(START, revise).unwrap();
+    g.add_edge(
+        revise,
+        Branch::new(|r: &Routing<Counter>| {
+            let count = r.update().and_then(|u| u.count).unwrap_or_default();
+            if count < 4 { "revise" } else { "done" }
+        })
+        .to("revise", revise)
+        .to("done", END),
+    )
+    .unwrap();
+    let counter = g
+        .compile()
+        .unwrap()
+        .invoke(CounterUpdate::default(), RunConfig::default())
+        .await
+        .unwrap();
+    assert_eq!(counter.count, 4);
+}
+
+/// A loop that would never finish on its own ends in the last step its
+/// recursion limit allows, by routing to `END` when no steps remain,
+/// instead of failing.
+#[tokio::test]
+async fn a_loop_ends_gracefully_at_the_recursion_limit() {
+    let mut g = GraphBuilder::<Counter>::new();
+    let spin = g
+        .add_node(
+            "spin",
+            node::from_fn(|s: Arc<Counter>, _ctx| async move {
+                Ok(Some(CounterUpdate {
+                    count: Some(s.count + 1),
+                }))
+            }),
+        )
+        .unwrap();
+    g.add_edge(START, spin).unwrap();
+    g.add_edge(
+        spin,
+        Branch::new(|r: &Routing<Counter>| {
+            if r.remaining_steps() == 0 {
+                "stop"
+            } else {
+                "spin"
+            }
+        })
+        .to("spin", spin)
+        .to("stop", END),
+    )
+    .unwrap();
+    let limit = std::num::NonZeroU32::new(5).unwrap();
+    let counter = g
+        .compile()
+        .unwrap()
+        .invoke(
+            CounterUpdate::default(),
+            RunConfig::default().with_recursion_limit(limit),
+        )
+        .await
+        .unwrap();
+    assert_eq!(counter.count, 5);
+}
+
+/// A conditional entry: a branch from `START` picks the first node from the
+/// input, before the input is applied.
+#[tokio::test]
+async fn a_branch_from_start_picks_where_the_run_begins() {
+    let mut g = GraphBuilder::<Document>::new();
+    let draft = g
+        .add_node(
+            "draft",
+            node::from_fn(|_s, _ctx| async move {
+                Ok(Some(DocumentUpdate {
+                    title: Some("Draft".to_owned()),
+                    revisions: None,
+                }))
+            }),
+        )
+        .unwrap();
+    let review = g
+        .add_node(
+            "review",
+            node::from_fn(|s: Arc<Document>, _ctx| async move {
+                Ok(Some(DocumentUpdate {
+                    title: None,
+                    revisions: Some(s.revisions + 1),
+                }))
+            }),
+        )
+        .unwrap();
+    g.add_edge(
+        START,
+        Branch::new(|r: &Routing<Document>| {
+            if r.update().is_some_and(|u| u.title.is_some()) {
+                "review"
+            } else {
+                "draft"
+            }
+        })
+        .to("draft", draft)
+        .to("review", review),
+    )
+    .unwrap();
+    g.add_edge(draft, review).unwrap();
+    g.add_edge(review, END).unwrap();
+    let graph = g.compile().unwrap();
+
+    let new = graph
+        .invoke(DocumentUpdate::default(), RunConfig::default())
+        .await
+        .unwrap();
+    assert_eq!((new.title.as_str(), new.revisions), ("Draft", 1));
+    let titled = DocumentUpdate {
+        title: Some("Mine".to_owned()),
+        revisions: None,
+    };
+    let given = graph.invoke(titled, RunConfig::default()).await.unwrap();
+    assert_eq!((given.title.as_str(), given.revisions), ("Mine", 1));
 }

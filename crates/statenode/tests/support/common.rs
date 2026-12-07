@@ -7,8 +7,9 @@ use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 
 use statenode::{
-    BoxError, ChannelSpec, CompiledGraph, END, GraphBuilder, NameError, NodeContext, NodeId,
-    ReduceError, RunConfig, RunError, START, Source, State, Target, TaskPath, node, reducer,
+    BoxError, Branch, ChannelSpec, CompiledGraph, END, GraphBuilder, NameError, NodeContext,
+    NodeId, ReduceError, Routing, RunConfig, RunError, START, Source, State, Target, TaskPath,
+    node, reducer,
 };
 
 /// A state with one replace channel, `count`.
@@ -105,6 +106,55 @@ pub struct GraphSpec {
     /// tests can vary the order in which a step's tasks complete. A node
     /// with no entry does not yield.
     pub yields: Vec<usize>,
+    /// The branches, in the order they are added.
+    pub branches: Vec<RoutedSpec>,
+}
+
+/// A branch: its source, its destinations, keyed `k0`, `k1`, … in order,
+/// and how its router chooses among them.
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+pub struct RoutedSpec {
+    /// The node the branch leaves, or `None` for `START`.
+    pub from: Option<usize>,
+    /// Where each key leads: `Some(node)`, or `None` for `END`.
+    pub dests: Vec<Option<usize>>,
+    /// How the router chooses.
+    pub router: RouterSpec,
+}
+
+/// A router, as data: a pure function of what it sees, choosing up to
+/// `max` keys, with repeats.
+#[derive(Debug, Clone, Copy)]
+#[allow(dead_code)]
+pub struct RouterSpec {
+    /// The step between the keys it chooses.
+    pub stride: usize,
+    /// The most keys it chooses.
+    pub max: usize,
+}
+
+#[allow(dead_code)]
+impl RouterSpec {
+    /// The keys, by index among `keys` of them, chosen from the length of
+    /// the state's visits, the length of the task's own update, and the
+    /// steps remaining: none, one, or several, with repeats.
+    pub fn choose(self, keys: usize, visits: usize, update: usize, remaining: u64) -> Vec<usize> {
+        let remaining = usize::try_from(remaining % 7).unwrap_or_default();
+        let seed = visits * 7 + update * 3 + remaining;
+        let count = seed % (self.max + 1);
+        (0..count)
+            .map(|j| (seed + j * self.stride) % keys.max(1))
+            .collect()
+    }
+
+    /// The keys chosen, as `k{index}`.
+    pub fn keys(self, keys: usize, visits: usize, update: usize, remaining: u64) -> Vec<String> {
+        self.choose(keys, visits, update, remaining)
+            .into_iter()
+            .map(|k| format!("k{k}"))
+            .collect()
+    }
 }
 
 /// What the reference interpreter expects of a run.
@@ -137,6 +187,7 @@ impl GraphSpec {
                 .collect(),
             joins: Vec::new(),
             yields: vec![0; len],
+            branches: Vec::new(),
         }
     }
 
@@ -192,6 +243,24 @@ impl GraphSpec {
                 .collect::<Result<Vec<NodeId>, _>>()?;
             g.add_edge(sources, node(*to)?)?;
         }
+        for spec in &self.branches {
+            let (router, keys) = (spec.router, spec.dests.len());
+            let mut branch = Branch::new(move |r: &Routing<Trace, Recorder>| {
+                router.keys(
+                    keys,
+                    r.state().visits.len(),
+                    r.update().map_or(0, String::len),
+                    r.remaining_steps(),
+                )
+            });
+            for (key, &end) in spec.dests.iter().enumerate() {
+                branch = branch.to(format!("k{key}"), target(end)?);
+            }
+            match spec.from {
+                Some(i) => g.add_edge(node(i)?, branch)?,
+                None => g.add_edge(START, branch)?,
+            }
+        }
         Ok(g.compile()?)
     }
 
@@ -212,9 +281,15 @@ impl GraphSpec {
     }
 
     /// The naive reference interpreter. Each step runs, in name order, every
-    /// node an edge leads to from the nodes of the step before, and every
-    /// node whose join has heard from all its sources, starting from
-    /// `START`'s targets, until no node is left or the limit is reached.
+    /// node an edge leads to from the nodes of the step before, every node
+    /// whose join has heard from all its sources, and every node a branch of
+    /// the nodes of the step before routed to, starting from `START`'s
+    /// targets and the destinations its branches route to, until no node is
+    /// left or the limit is reached.
+    ///
+    /// A node's router sees the state as the step began, its node's own
+    /// update (its name), and the steps remaining; a `START` router sees the
+    /// initial state, the input, and the whole limit.
     ///
     /// After each step, in this order: a complete join whose target ran is
     /// reset, then the sources that ran arrive at their joins. A join
@@ -223,10 +298,12 @@ impl GraphSpec {
     /// joins complete afterwards are exactly those that fire next.
     pub fn interpret(&self, limit: u32) -> Reference {
         let limit = u64::from(limit);
+        let start_routed = self.routed(None, 0, "input".len(), limit);
         let mut planned: BTreeSet<(String, usize)> = self
             .start
             .iter()
             .flatten()
+            .chain(&start_routed)
             .map(|&i| (Self::name(i), i))
             .collect();
         let mut arrived: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); self.joins.len()];
@@ -241,6 +318,7 @@ impl GraphSpec {
                     limited: true,
                 };
             }
+            let snapshot = trace.len();
             for (node, _) in &planned {
                 visits.push(Visit {
                     node: node.clone(),
@@ -262,10 +340,17 @@ impl GraphSpec {
                 .zip(&arrived)
                 .filter(|((sources, _), heard)| heard.len() == sources.len())
                 .map(|((_, target), _)| target);
+            let routed: Vec<usize> = ran
+                .iter()
+                .flat_map(|&i| {
+                    self.routed(Some(i), snapshot, Self::name(i).len(), limit - step - 1)
+                })
+                .collect();
             planned = ran
                 .iter()
                 .flat_map(|&i| self.successors.get(i).into_iter().flatten().flatten())
                 .chain(fired)
+                .chain(&routed)
                 .map(|&j| (Self::name(j), j))
                 .collect();
             step += 1;
@@ -275,6 +360,31 @@ impl GraphSpec {
             trace,
             limited: false,
         }
+    }
+}
+
+impl GraphSpec {
+    /// The nodes the branches leaving `from` route to, in order, when their
+    /// routers see a state of `visits` visits, an update of length `update`,
+    /// and `remaining` steps; keys leading to `END` route nowhere.
+    fn routed(
+        &self,
+        from: Option<usize>,
+        visits: usize,
+        update: usize,
+        remaining: u64,
+    ) -> Vec<usize> {
+        self.branches
+            .iter()
+            .filter(|branch| branch.from == from)
+            .flat_map(|branch| {
+                branch
+                    .router
+                    .choose(branch.dests.len(), visits, update, remaining)
+                    .into_iter()
+                    .filter_map(|key| branch.dests.get(key).copied().flatten())
+            })
+            .collect()
     }
 }
 

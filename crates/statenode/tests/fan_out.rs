@@ -124,6 +124,7 @@ async fn a_fan_out_costs_one_step_of_the_limit() {
         successors: vec![vec![None]; 3],
         joins: Vec::new(),
         yields: vec![0; 3],
+        branches: Vec::new(),
     };
     let (result, visits) = spec.run(1).await.unwrap();
     assert_eq!(
@@ -241,6 +242,7 @@ async fn wide_fan_outs_merge_in_task_path_order() {
             successors: vec![vec![None]; len],
             joins: Vec::new(),
             yields: (0..len).rev().collect(),
+            branches: Vec::new(),
         };
         let (result, _) = spec.run(1).await.unwrap();
         assert_eq!(result.unwrap().visits, spec.interpret(1).trace, "len {len}");

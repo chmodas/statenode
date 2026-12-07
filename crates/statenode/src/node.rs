@@ -71,6 +71,12 @@ impl<S: State> NodeOutput<S> {
     pub(crate) fn into_update(self) -> Option<S::Update> {
         self.update
     }
+
+    /// The update this output carries, if any, borrowed, for the node's
+    /// routers to see.
+    pub(crate) const fn update_ref(&self) -> Option<&S::Update> {
+        self.update.as_ref()
+    }
 }
 
 impl<S: State> From<()> for NodeOutput<S> {
@@ -142,10 +148,12 @@ impl<C> NodeContext<C> {
     /// How many supersteps may still run after this one before the run hits
     /// its recursion limit.
     ///
-    /// It is 0 in the last superstep the limit allows, so a node can stop a
-    /// loop gracefully instead of failing with
-    /// [`RunError::RecursionLimit`](crate::RunError::RecursionLimit). This is
-    /// LangGraph's `RemainingSteps`.
+    /// It is 0 in the last superstep the limit allows, so a loop can end
+    /// gracefully instead of failing with
+    /// [`RunError::RecursionLimit`](crate::RunError::RecursionLimit): a
+    /// [`Branch`](crate::Branch) out of the loop reads the same count from
+    /// [`Routing::remaining_steps`](crate::Routing::remaining_steps) and routes
+    /// to [`END`](crate::END).
     #[must_use]
     pub const fn remaining_steps(&self) -> u64 {
         self.remaining_steps
