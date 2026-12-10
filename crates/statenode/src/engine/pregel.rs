@@ -540,15 +540,19 @@ mod tests {
     }
 
     /// The routes of a branch resolve to the trigger channels of their
-    /// destinations, in order, duplicates kept and `END` writing nothing.
+    /// destinations, in order, duplicates kept and `END` writing nothing. No
+    /// routes at all are tried on every case.
     #[proptest]
     fn routes_resolve_to_trigger_channels_in_order(
         parts: Parts,
-        #[strategy(prop::collection::vec(any::<prop::sample::Index>(), 0..6))] picks: Vec<
+        #[strategy(prop::collection::vec(any::<prop::sample::Index>(), 1..6))] picks: Vec<
             prop::sample::Index,
         >,
     ) {
         let w = Wiring::new(parts.topology());
+        for index in 0..parts.branches().len() {
+            prop_assert_eq!(w.resolve(index, &Routes::empty()), Ok(Vec::new()));
+        }
         for (index, branch) in parts.branches().iter().enumerate() {
             let chosen: Vec<&(Cow<'static, str>, Option<usize>)> =
                 picks.iter().map(|pick| pick.get(&branch.routes)).collect();
@@ -791,15 +795,17 @@ mod tests {
     }
 
     /// The channels completed tasks write are their nodes' successors, in
-    /// task order, then the channels their branches routed to.
+    /// task order, then the channels their branches routed to; with no
+    /// tasks, only the routed ones, as in the input's barrier.
     #[proptest]
     fn routed_writes_follow_the_static_ones(
         parts: Parts,
-        #[strategy(prop::collection::vec(0..#parts.names.len(), 0..4))] tasks: Vec<usize>,
+        #[strategy(prop::collection::vec(0..#parts.names.len(), 1..4))] tasks: Vec<usize>,
         #[strategy(prop::collection::vec(0..#parts.names.len(), 0..4))] routed: Vec<usize>,
     ) {
         let w = Wiring::new(parts.topology());
         let s = Scheduler::new(&w);
+        prop_assert_eq!(s.written_by(&[], routed.clone()), routed.clone());
         let mut expected: Vec<usize> = tasks
             .iter()
             .flat_map(|&node| parts.successors[node].clone())

@@ -1550,25 +1550,29 @@ mod tests {
 
     /// Branch destinations count as reachable, as plain edges do: a chain of
     /// both validates, and cutting it anywhere after `START` reports the
-    /// first node by name past the cut.
+    /// first node by name past the cut. The whole chain is tried on every
+    /// case, beside the cut one.
     #[proptest]
     fn branches_reach_their_destinations(
         #[strategy(Just((0..6).collect::<Vec<usize>>()).prop_shuffle())] order: Vec<usize>,
         #[strategy(0..2_usize)] shift: usize,
-        #[strategy(1..=#order.len())] cut: usize,
+        #[strategy(1..#order.len())] cut: usize,
     ) {
         let names = names(&order);
-        let (t, _) = mixed_chain(&names, shift, cut);
-        let first_past_cut = names
-            .get(cut..)
-            .into_iter()
-            .flatten()
-            .min()
-            .map(|n| name(n));
-        prop_assert_eq!(
-            t.validate(Ok(Vec::new())).err(),
-            first_past_cut.map(|node| BuildError::Unreachable { node })
-        );
+        // A cut at the length leaves the chain whole.
+        for cut in [cut, names.len()] {
+            let (t, _) = mixed_chain(&names, shift, cut);
+            let first_past_cut = names
+                .get(cut..)
+                .into_iter()
+                .flatten()
+                .min()
+                .map(|n| name(n));
+            prop_assert_eq!(
+                t.validate(Ok(Vec::new())).err(),
+                first_past_cut.map(|node| BuildError::Unreachable { node })
+            );
+        }
     }
 
     /// Branch destinations stay out of the static `start` and `successors`,

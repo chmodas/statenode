@@ -163,16 +163,62 @@ pub struct GraphBuilder<S: State, C = ()> {
     routers: Vec<BoxRouter<S, C>>,
 }
 
-impl<S: State + Default, C> GraphBuilder<S, C> {
-    /// A builder whose runs start from `S::default()`.
+impl<S: State, C> GraphBuilder<S, C> {
+    /// A builder whose runs start from `initial`, for a state that has no
+    /// [`Default`], or whose runs should start elsewhere.
+    ///
+    /// Every run starts from a clone of `initial` before its input is
+    /// applied, and [`compile`](Self::compile) reads the graph's channels
+    /// from it.
+    ///
+    /// # Examples
+    ///
+    /// A state that needs a starting value, so it has no `Default`:
+    ///
+    /// ```
+    /// use statenode::{ChannelSpec, GraphBuilder, NameError, ReduceError, State, TaskPath, reducer};
+    ///
+    /// /// A budget that every node spends from.
+    /// #[derive(Clone)]
+    /// struct Budget {
+    ///     left: u64,
+    /// }
+    ///
+    /// impl State for Budget {
+    ///     type Update = u64;
+    ///
+    ///     fn channels(&self) -> Result<Vec<ChannelSpec>, NameError> {
+    ///         Ok(vec![ChannelSpec::new("left")?])
+    ///     }
+    ///
+    ///     fn apply_step(&mut self, updates: Vec<(TaskPath, u64)>) -> Result<(), ReduceError> {
+    ///         let spent = updates.iter().map(|(path, cost)| (path, *cost));
+    ///         reducer::combine(&mut self.left, spent, |left, cost| {
+    ///             *left = left.saturating_sub(cost)
+    ///         });
+    ///         Ok(())
+    ///     }
+    /// }
+    ///
+    /// let g = GraphBuilder::<Budget>::with_initial_state(Budget { left: 100 });
+    /// # drop(g);
+    /// ```
     #[must_use]
-    pub fn new() -> Self {
+    pub fn with_initial_state(initial: S) -> Self {
         Self {
-            initial: S::default(),
+            initial,
             topology: Topology::new(),
             nodes: Vec::new(),
             routers: Vec::new(),
         }
+    }
+}
+
+impl<S: State + Default, C> GraphBuilder<S, C> {
+    /// A builder whose runs start from `S::default()`.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::with_initial_state(S::default())
     }
 }
 
@@ -542,12 +588,12 @@ mod tests {
 
     /// A `Vec` or a slice of handles converts to a join of exactly those
     /// handles, in the order given, whatever their number, order or repeats:
-    /// the conversion checks nothing.
+    /// the conversion checks nothing. The empty list is tried on every case.
     #[proptest]
     fn a_list_of_handles_converts_to_a_join_in_order(
         #[strategy(1..8usize)] nodes: usize,
         /// The nodes listed, by index.
-        #[strategy(prop::collection::vec(0..#nodes, 0..8))]
+        #[strategy(prop::collection::vec(0..#nodes, 1..8))]
         picks: Vec<usize>,
     ) {
         let mut g = GraphBuilder::<Counter>::new();
@@ -555,14 +601,28 @@ mod tests {
             .map(|i| g.add_node(&format!("n{i}"), node::from_fn(noop)).unwrap())
             .collect();
         let listed: Vec<NodeId> = picks.iter().map(|&i| ids[i]).collect();
-        prop_assert_eq!(
-            Sources::from(listed.as_slice()),
-            Sources::Join(listed.clone())
-        );
-        prop_assert_eq!(Sources::from(listed.clone()), Sources::Join(listed));
+        for listed in [Vec::new(), listed] {
+            prop_assert_eq!(
+                Sources::from(listed.as_slice()),
+                Sources::Join(listed.clone())
+            );
+            prop_assert_eq!(Sources::from(listed.clone()), Sources::Join(listed));
+        }
     }
 
     // --- GraphBuilder --------------------------------------------------------
+
+    /// A builder keeps the state it was given as its runs' initial state,
+    /// and `new` starts from the default.
+    #[proptest]
+    fn a_builder_starts_from_its_initial_state(count: i64) {
+        let given = GraphBuilder::<Counter>::with_initial_state(Counter {
+            count,
+            ..Counter::default()
+        });
+        prop_assert_eq!(given.initial.count, count);
+        prop_assert_eq!(GraphBuilder::<Counter>::new().initial.count, 0);
+    }
 
     /// `add_node` rejects an invalid name and a name already taken and only
     /// registers the node in between.

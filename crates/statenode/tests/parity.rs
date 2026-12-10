@@ -6,12 +6,20 @@ use proptest::prelude::*;
 use test_strategy::{Arbitrary, proptest};
 
 use statenode::RunError;
+#[cfg(feature = "dynamic")]
+use statenode::dynamic::{DynChannel, DynReducer};
+#[cfg(feature = "dynamic")]
+use statenode::serde_json::Value;
+#[cfg(feature = "dynamic")]
+use statenode::{BoxError, DynState, DynUpdate};
 
 /// Helpers shared with the other test binaries.
 mod support {
     pub mod common;
 }
 
+#[cfg(feature = "dynamic")]
+use crate::support::common::TraceState;
 use crate::support::common::{GraphSpec, RoutedSpec, RouterSpec, sorted};
 
 /// A graph of up to 16 nodes in which every node is reachable: each node but
@@ -214,4 +222,59 @@ async fn runs_do_not_depend_on_the_builder(case: Case) {
     let (second, second_visits) = spec.run(case.limit).await.unwrap();
     prop_assert_eq!(sorted(first_visits), sorted(second_visits));
     prop_assert_eq!(first.ok(), second.ok());
+}
+
+/// A run over a `DynState` whose one append channel records the visits,
+/// built at run time, matches the reference interpreter as a typed state's
+/// run does.
+#[cfg(feature = "dynamic")]
+#[proptest(async = "tokio", cases = 64)]
+async fn a_dynamic_state_matches_the_reference_interpreter(case: Case) {
+    let spec = case.spec();
+    let (result, visits) = spec.run_over::<DynState>(case.limit).await.unwrap();
+    let expected = spec.interpret(case.limit);
+    prop_assert_eq!(sorted(visits), expected.visits);
+    match result {
+        Ok(state) => {
+            prop_assert!(!expected.limited);
+            prop_assert_eq!(state.visits(), expected.trace);
+        }
+        Err(RunError::RecursionLimit { limit, .. }) => {
+            prop_assert!(expected.limited);
+            prop_assert_eq!(limit.get(), case.limit);
+        }
+        Err(other) => prop_assert!(false, "unexpected error {:?}", other),
+    }
+}
+
+/// The visits as a `DynState`'s append channel, `visits`, of names.
+#[cfg(feature = "dynamic")]
+impl TraceState for DynState {
+    fn initial() -> Result<Self, BoxError> {
+        let visits = DynChannel::new("visits", DynReducer::Append)?;
+        Ok(DynState::new([visits])?)
+    }
+
+    fn visit(name: String) -> DynUpdate {
+        DynUpdate::new().write("visits", vec![name])
+    }
+
+    fn visits(&self) -> Vec<String> {
+        self.get("visits")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(ToOwned::to_owned)
+            .collect()
+    }
+
+    fn recorded(update: &DynUpdate) -> usize {
+        update
+            .get("visits")
+            .and_then(Value::as_array)
+            .and_then(|names| names.first())
+            .and_then(Value::as_str)
+            .map_or(0, str::len)
+    }
 }

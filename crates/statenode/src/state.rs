@@ -58,7 +58,8 @@ pub trait State: Clone + Send + Sync + 'static {
     /// The state's channels, in declaration order.
     ///
     /// The channels come from the instance rather than from the type, so a
-    /// state whose schema is only known at run time can implement this trait.
+    /// state whose schema is only known at run time, such as the `dynamic`
+    /// feature's `DynState`, can implement this trait.
     /// Every instance used by one graph must return the same channels; the
     /// graph reads them once when it is compiled.
     ///

@@ -269,7 +269,7 @@ impl fmt::Display for ConflictingWrites {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let step = self.first.step();
         let rule = "but a replace channel accepts one write per step; \
-            use a reducer that merges writes, such as `append` or `combine`";
+            use a reducer that merges writes";
         if self.first == self.second {
             write!(
                 f,
@@ -290,7 +290,7 @@ impl fmt::Display for ConflictingWrites {
 impl std::error::Error for ConflictingWrites {}
 
 /// A task, described for an error message.
-struct Task<'a>(&'a TaskPath);
+pub(crate) struct Task<'a>(pub(crate) &'a TaskPath);
 
 impl fmt::Display for Task<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -639,7 +639,7 @@ mod tests {
     fn error_messages_name_the_problem() {
         let message = |first, second| ConflictingWrites { first, second }.to_string();
         let tail = "but a replace channel accepts one write per step; \
-            use a reducer that merges writes, such as `append` or `combine`";
+            use a reducer that merges writes";
         assert_eq!(
             message(pull(3, "a"), pull(3, "b")),
             format!("node `a` and node `b` both wrote in step 3, {tail}")
