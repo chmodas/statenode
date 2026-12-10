@@ -83,6 +83,43 @@ impl State for Trace {
     }
 }
 
+/// A state that records every node that runs, so the reference
+/// interpreter's runs can be checked on it: [`Trace`], or any other state
+/// that keeps the same record.
+#[allow(dead_code)]
+pub trait TraceState: State {
+    /// The state every run starts from, with no visits.
+    ///
+    /// # Errors
+    ///
+    /// If the state cannot be built.
+    fn initial() -> Result<Self, BoxError>;
+    /// The update recording that the node `name` ran.
+    fn visit(name: String) -> Self::Update;
+    /// The visits recorded, in order.
+    fn visits(&self) -> Vec<String>;
+    /// The length of the name `update` records.
+    fn recorded(update: &Self::Update) -> usize;
+}
+
+impl TraceState for Trace {
+    fn initial() -> Result<Self, BoxError> {
+        Ok(Self::default())
+    }
+
+    fn visit(name: String) -> String {
+        name
+    }
+
+    fn visits(&self) -> Vec<String> {
+        self.visits.clone()
+    }
+
+    fn recorded(update: &String) -> usize {
+        update.len()
+    }
+}
+
 /// A graph of `len` nodes, `n0` to `n{len-1}`, wired by node index.
 ///
 /// The spec does not remove repeats: an edge or join listed twice makes
@@ -200,7 +237,16 @@ impl GraphSpec {
     /// If an edge names a node that does not exist, or the builder rejects
     /// the graph.
     pub fn build(&self) -> Result<CompiledGraph<Trace, Recorder>, BoxError> {
-        let mut g = GraphBuilder::<Trace, Recorder>::new();
+        self.build_over::<Trace>()
+    }
+
+    /// [`build`](Self::build), over the state `S`.
+    ///
+    /// # Errors
+    ///
+    /// As for [`build`](Self::build).
+    pub fn build_over<S: TraceState>(&self) -> Result<CompiledGraph<S, Recorder>, BoxError> {
+        let mut g = GraphBuilder::<S, Recorder>::with_initial_state(S::initial()?);
         let ids = (0..self.len)
             .map(|i| {
                 let yields = self.yields.get(i).copied().unwrap_or_default();
@@ -219,7 +265,7 @@ impl GraphSpec {
                                 step: ctx.step(),
                                 remaining: ctx.remaining_steps(),
                             });
-                        Ok(Some(node))
+                        Ok(Some(S::visit(node)))
                     }),
                 )
             })
@@ -245,11 +291,11 @@ impl GraphSpec {
         }
         for spec in &self.branches {
             let (router, keys) = (spec.router, spec.dests.len());
-            let mut branch = Branch::new(move |r: &Routing<Trace, Recorder>| {
+            let mut branch = Branch::new(move |r: &Routing<S, Recorder>| {
                 router.keys(
                     keys,
-                    r.state().visits.len(),
-                    r.update().map_or(0, String::len),
+                    r.state().visits().len(),
+                    r.update().map_or(0, S::recorded),
                     r.remaining_steps(),
                 )
             });
@@ -272,10 +318,25 @@ impl GraphSpec {
     /// If `limit` is zero, the graph cannot be built, or the recorder's lock
     /// is poisoned.
     pub async fn run(&self, limit: u32) -> Result<(Result<Trace, RunError>, Vec<Visit>), BoxError> {
+        self.run_over::<Trace>(limit).await
+    }
+
+    /// [`run`](Self::run), over the state `S`.
+    ///
+    /// # Errors
+    ///
+    /// As for [`run`](Self::run).
+    pub async fn run_over<S: TraceState>(
+        &self,
+        limit: u32,
+    ) -> Result<(Result<S, RunError>, Vec<Visit>), BoxError> {
         let recorder = Recorder::default();
         let limit = std::num::NonZeroU32::new(limit).ok_or("the recursion limit is zero")?;
         let config = RunConfig::new(Arc::clone(&recorder)).with_recursion_limit(limit);
-        let result = self.build()?.invoke(String::from("input"), config).await;
+        let result = self
+            .build_over::<S>()?
+            .invoke(S::visit(String::from("input")), config)
+            .await;
         let visits = recorder.lock().map_err(|e| e.to_string())?.clone();
         Ok((result, visits))
     }

@@ -8,12 +8,16 @@ license.workspace = true
 repository.workspace = true
 
 [features]
-default = ["derive"]
-# `#[derive(State)]`, re-exported from `statenode-macros`.
+default = ["derive", "dynamic"]
+# `#[derive(State)]` and `#[derive(Route)]`, re-exported from `statenode-macros`.
 derive = ["dep:statenode-macros"]
+# `DynState`, a state whose channels are named and typed at run time, over
+# `serde_json` values.
+dynamic = ["dep:serde_json"]
 
 [dependencies]
 futures-util = { workspace = true, features = ["alloc"] }
+serde_json = { workspace = true, optional = true }
 statenode-macros = { workspace = true, optional = true }
 tower = { workspace = true, features = ["util"] }
 
@@ -34,3 +38,8 @@ required-features = ["derive"]
 [[test]]
 name = "examples"
 required-features = ["derive"]
+
+# Graphs over a `DynState`.
+[[test]]
+name = "dynamic"
+required-features = ["dynamic"]

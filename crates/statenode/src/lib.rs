@@ -60,6 +60,22 @@ feature, on by default, adds `#[derive(State)]`, which writes the
 implementation for a struct.
 "
 )]
+#![cfg_attr(
+    feature = "dynamic",
+    doc = "
+A state whose channels are only known at run time, such as one read from a
+specification, is a [`DynState`]: its channels hold JSON values, each of
+one kind, and combine their writes with reducers chosen from a fixed set.
+See [`dynamic`].
+"
+)]
+#![cfg_attr(
+    not(feature = "dynamic"),
+    doc = "
+The `dynamic` feature, on by default, adds `DynState`, a state whose
+channels are only known at run time and hold JSON values.
+"
+)]
 //!
 //! A capturing `async` closure does not implement `Fn`, so it cannot be a
 //! node; clone the captures into an `async move` block instead:
@@ -85,6 +101,8 @@ implementation for a struct.
 mod branch;
 mod builder;
 mod config;
+#[cfg(feature = "dynamic")]
+pub mod dynamic;
 mod engine;
 mod name;
 pub mod node;
@@ -99,10 +117,16 @@ pub use builder::{
     BuildError, END, End, GraphBuilder, NodeId, START, Source, Sources, Start, Target,
 };
 pub use config::{DEFAULT_RECURSION_LIMIT, RunConfig};
+#[cfg(feature = "dynamic")]
+pub use dynamic::{DynState, DynUpdate};
 pub use engine::{CompiledGraph, RunError};
 pub use name::{MAX_NAME_LEN, NameError, NodeName};
 #[doc(inline)]
 pub use node::{BoxError, NodeContext, NodeError, NodeInput, NodeOutput};
+/// The `serde_json` crate, whose `Value` and `Map` are part of the
+/// [`dynamic`] API, so callers use the same version.
+#[cfg(feature = "dynamic")]
+pub use serde_json;
 pub use state::{ChannelSpec, ReduceError, State};
 /// Derives [`Route`](trait@Route) for an enum whose variants have no
 /// fields, so a [`Branch`]'s router can return its variants as route keys.

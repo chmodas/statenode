@@ -240,6 +240,7 @@ mod tests {
             Word::Capital(0),
             Word::Acronym(1),
             Word::Acronym(0),
+            Word::Capital(1),
             Word::Numbered(2),
         ];
         prop::collection::vec(any::<Word>(), 0..4).prop_map(move |extra| {
@@ -554,27 +555,30 @@ mod tests {
 
     /// A struct of any shape or a union, with any number of fields, with or
     /// without generics and other attributes, is one error at its keyword.
+    /// No fields are tried on every case, beside some.
     #[proptest]
-    fn only_an_enum_takes_the_derive(#[strategy(0..4_usize)] count: usize) {
+    fn only_an_enum_takes_the_derive(#[strategy(1..4_usize)] count: usize) {
         let message = "`Route` can only be derived for an enum whose variants have no fields";
-        let named: Vec<String> = (0..count).map(|i| format!("a{i}: u8")).collect();
-        let named = named.join(", ");
-        let unnamed = vec!["u8"; count].join(", ");
-        for attrs in ["", "#[allow(dead_code)] #[doc = \"x\"] "] {
-            for generics in ["", "<T>"] {
-                for item in [
-                    format!("struct S{generics};"),
-                    format!("struct S{generics}({unnamed});"),
-                    format!("struct S{generics} {{ {named} }}"),
-                    format!("union U{generics} {{ {named} }}"),
-                ] {
-                    let source = format!("{attrs}{item}");
-                    prop_assert_eq!(
-                        errors(&source),
-                        vec![(message.to_owned(), attrs.len())],
-                        "{}",
-                        source
-                    );
+        for count in [0, count] {
+            let named: Vec<String> = (0..count).map(|i| format!("a{i}: u8")).collect();
+            let named = named.join(", ");
+            let unnamed = vec!["u8"; count].join(", ");
+            for attrs in ["", "#[allow(dead_code)] #[doc = \"x\"] "] {
+                for generics in ["", "<T>"] {
+                    for item in [
+                        format!("struct S{generics};"),
+                        format!("struct S{generics}({unnamed});"),
+                        format!("struct S{generics} {{ {named} }}"),
+                        format!("union U{generics} {{ {named} }}"),
+                    ] {
+                        let source = format!("{attrs}{item}");
+                        prop_assert_eq!(
+                            errors(&source),
+                            vec![(message.to_owned(), attrs.len())],
+                            "{}",
+                            source
+                        );
+                    }
                 }
             }
         }

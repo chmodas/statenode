@@ -71,39 +71,42 @@ mod tests {
 
     /// Every enum expands to exactly its reference: an `impl Route` with the
     /// enum's generics, its keys in declaration order in `KEYS`, and a match
-    /// from each variant to its key, whatever the variants, including none.
+    /// from each variant to its key, whatever the variants, including none,
+    /// which is tried on every case.
     #[proptest]
     fn every_enum_expands_as_its_reference(
-        #[strategy(prop::collection::btree_set("[A-Z][a-z0-9]{0,5}", 0..6))]
+        #[strategy(prop::collection::btree_set("[A-Z][a-z0-9]{0,5}", 1..6))]
         names: std::collections::BTreeSet<String>,
     ) {
-        let names: Vec<String> = names.into_iter().collect();
-        let keys: Vec<String> = names.iter().map(|name| format!("k_{name}")).collect();
-        for [declared, params, args, where_clause] in GENERICS {
-            let variants: Vec<String> = names
-                .iter()
-                .zip(&keys)
-                .map(|(name, key)| format!("#[route(key = {key:?})] {name}"))
-                .collect();
-            let source = format!("enum E{declared} {{ {} }}", variants.join(", "));
-            let def = syn::parse_str(&source)
-                .and_then(RouteDef::parse)
-                .expect("the enum parses");
-            let (params, args, where_clause) = (tokens(params), tokens(args), tokens(where_clause));
-            let idents = names.iter().map(|name| tokens(name));
-            let expected = quote! {
-                #[automatically_derived]
-                impl #params ::statenode::Route for E #args #where_clause {
-                    const KEYS: &'static [&'static str] = &[#(#keys),*];
+        for names in [Vec::new(), names.into_iter().collect::<Vec<String>>()] {
+            let keys: Vec<String> = names.iter().map(|name| format!("k_{name}")).collect();
+            for [declared, params, args, where_clause] in GENERICS {
+                let variants: Vec<String> = names
+                    .iter()
+                    .zip(&keys)
+                    .map(|(name, key)| format!("#[route(key = {key:?})] {name}"))
+                    .collect();
+                let source = format!("enum E{declared} {{ {} }}", variants.join(", "));
+                let def = syn::parse_str(&source)
+                    .and_then(RouteDef::parse)
+                    .expect("the enum parses");
+                let (params, args, where_clause) =
+                    (tokens(params), tokens(args), tokens(where_clause));
+                let idents = names.iter().map(|name| tokens(name));
+                let expected = quote! {
+                    #[automatically_derived]
+                    impl #params ::statenode::Route for E #args #where_clause {
+                        const KEYS: &'static [&'static str] = &[#(#keys),*];
 
-                    fn key(&self) -> &'static str {
-                        match *self {
-                            #(Self::#idents => #keys,)*
+                        fn key(&self) -> &'static str {
+                            match *self {
+                                #(Self::#idents => #keys,)*
+                            }
                         }
                     }
-                }
-            };
-            prop_assert_eq!(route(&def).to_string(), expected.to_string(), "{}", source);
+                };
+                prop_assert_eq!(route(&def).to_string(), expected.to_string(), "{}", source);
+            }
         }
     }
 }

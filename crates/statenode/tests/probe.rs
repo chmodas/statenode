@@ -147,6 +147,39 @@ async fn runs_closure_and_service_nodes_to_the_end() {
     );
 }
 
+/// A builder given an initial state starts every run from it, not from the
+/// default.
+#[tokio::test]
+async fn a_run_starts_from_the_builders_initial_state() {
+    let mut g = Builder::with_initial_state(Probe {
+        value: 7,
+        log: vec!["seeded".to_owned()],
+    });
+    let set = g
+        .add_node(
+            "set",
+            node::from_fn(|s: Arc<Probe>, _ctx| async move {
+                Ok(NodeOutput::update(ProbeUpdate::Set(s.value * 2)))
+            }),
+        )
+        .unwrap();
+    g.add_edge(START, set).unwrap();
+    g.add_edge(set, END).unwrap();
+    let graph = g.compile().unwrap();
+    let config = RunConfig::new(ProbeCtx { label: "ctx" });
+    let out = graph
+        .invoke(ProbeUpdate::Log("input".to_owned()), config)
+        .await
+        .unwrap();
+    assert_eq!(
+        out,
+        Probe {
+            value: 14,
+            log: vec!["seeded".to_owned(), "input".to_owned()],
+        }
+    );
+}
+
 #[tokio::test]
 async fn clones_share_the_graph_and_runs_are_independent() {
     let graph = happy_graph().unwrap();
